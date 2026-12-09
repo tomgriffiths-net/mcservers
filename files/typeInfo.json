@@ -46,7 +46,7 @@
             "run": {
                 "maxMem": 4096,
                 "jarFile": false,
-                "customArgs": "<file:libraries/net/minecraftforge/forge/<version>-<specialversion>/win_args.txt>"
+                "customArgs": "<file:libraries/net/minecraftforge/forge/<version>-<specialversion>/<ifwindows:win:unix>_args.txt>"
             },
             "setup":{
                 "installerFunction": "forge_installer::installForge('<version>', '<specialversion>', '<serverdiresc>');",

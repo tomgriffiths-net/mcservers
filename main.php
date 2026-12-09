@@ -14,7 +14,7 @@ class mcservers{
     public static function init():void{
         $defaultSettings = array(
             "serversPath"            => "mcservers",
-            "libraryPath"            => "mcservers\\library",
+            "libraryPath"            => "mcservers/library",
             "mainServers"            => [],
             "autostartMainServers"   => true,
             "backupsPath"            => "mcserverbackups",
@@ -26,96 +26,10 @@ class mcservers{
             settings::set($settingName, $settingValue, false);
         }
         
-        mklog(1, 'Checking Java version');
-        if(!self::whatJavaVersionIsInstalled()){
-            echo 'Java JDK is not installed, would you like to install JDK 25 LTS?' . "\n";
-            if(user_input::yesNo()){
-                echo 'Downloading Java' . "\n";
-                if(downloader::downloadFile('https://download.oracle.com/java/25/latest/jdk-25_windows-x64_bin.exe','temp\\latestJDK.exe')){
-                    echo "Running installer\n";
-                    if(!cmd::run('temp\\latestJDK.exe')){
-                        echo "Failed to run the installer!\n";
-                    }
-                    unlink('temp\\latestJDK.exe');
-                }
-                else{
-                    echo "Failed to download java";
-                }
-            }
-            else{
-                echo "Not installing java\n";
-            }
-        }
-
-        //Move settings to mcserversInfo file if not done already.
-        if(settings::isset('servers')){
-            $servers = settings::read('servers');
-            $serversDir = self::serverDir();
-            if(!is_array($servers) || !is_string($serversDir)){
-                mklog(2, 'Cannot upgrade server settings to server info file');
-                return;
-            }
-
-            foreach($servers as $serverId => $serverInfo){
-                if(!json::writeFile($serversDir . "\\" . $serverId . "\\mcserversInfo.json", $serverInfo, false)){
-                    mklog(2, 'Failed to migrate server settings for server ' . $serverId);
-                    continue;
-                }
-
-                mklog(1, 'Migrated settings for server ' . $serverId . ' to mcserversInfo.json inside its server folder');
-                unset($servers[$serverId]);
-            }
-
-            if(empty($servers)){
-                settings::unset('servers');
-            }
-            else{
-                mklog(2, "Not all servers were converted to mcserversinfo file");
-            }
-        }
-
-        //upgrade mcserversInfo.json to v2 for each server if not done allready
-        if(!settings::isset("upgradedMcInfoToV2")){
-            mklog(1, "Upgrading servers mcserverInfo to V2");
-
-            $servers = self::allServers();
-            if(!is_array($servers)){
-                mklog(2, "Failed to get servers list");
-                return;
-            }
-
-            $newServer = [];
-            foreach($servers as $id){
-                $server = self::serverInfo($id);
-                if(!is_array($server)){
-                    mklog(2, "Failed to read mcserversInfo.json for server " . $id);
-                    continue;
-                }
-
-                if(!isset($server['version']['type']) || !isset($server['version']['version']) || !isset($server['version']['special_version'])){
-                    mklog(2, "Insufficient version information to update mcserverInfo for server " . $id);
-                    continue;
-                }
-
-                $newServer = self::serverTypeInfo($server['version']['type'], $server['version']['version'], $server['version']['special_version']);
-                if(!is_array($newServer)){
-                    mklog(2, "Failed to get updated spec for server " . $id . " with type " . $server['version']['type']);
-                    continue;
-                }
-
-                $newServer['name'] = $server['name'];
-                if($newServer['run']['jarFile'] === ""){
-                    $newServer['run']['jarFile'] = basename(glob(self::serverDir($id) . "\\*.jar")[0]);
-                }
-
-                if(!self::setServerInfo($id, $newServer)){
-                    mklog(2, "Failed to save new mcserversInfo.json for server " . $id);
-                }
-            }
-
-            if(!settings::set("upgradedMcInfoToV2", true)){
-                mklog(2, "Failed to save setting upgradedMcInfoToV2");
-            }
+        // e_java asks to install Java at startup (it initialises first as a dependency),
+        // and each server installs the version it needs when it is created or updated.
+        if(!e_java::installed()){
+            mklog(2, 'Java is not installed, Minecraft servers cannot start until it is installed');
         }
     }
     /**
@@ -473,7 +387,7 @@ class mcservers{
             else{
                 $serversPath = self::serverDir();
                 if(is_string($serversPath)){
-                    return is_file($serversPath . "\\" . $id . "\\mcserversInfo.json");
+                    return is_file(self::joinPath($serversPath, $id, "mcserversInfo.json"));
                 }
             }
         }
@@ -496,7 +410,7 @@ class mcservers{
             if($serverInfo['spec']['hasPropertiesFile']){
                 $properties = self::parseServerPropertiesFile($id);
                 if(is_array($properties)){
-                    return isset($properties['enable-rcon']) && ($properties['enable-rcon'] == "true");
+                    return isset($properties['enable-rcon']) && ($properties['enable-rcon'] === "true");
                 }
             }
             else{
@@ -515,7 +429,7 @@ class mcservers{
     public static function serverInfo(string $id):mixed{
         $serversPath = self::serverDir($id);
         if(is_string($serversPath)){
-            return json::readFile($serversPath . "\\mcserversInfo.json", false);
+            return json::readFile(self::joinPath($serversPath, "mcserversInfo.json"), false);
         }
 
         return false;
@@ -526,7 +440,7 @@ class mcservers{
             return false;
         }
 
-        return json::writeFile($serverDir . "\\mcserversInfo.json", $info, true);
+        return json::writeFile(self::joinPath($serverDir, "mcserversInfo.json"), $info, true);
     }
     //Server properties file
     /**
@@ -559,7 +473,7 @@ class mcservers{
 
         $serverDir = self::serverDir(); //Should be correct as serverinfo is an array
 
-        return parse_ini_file($serverDir . "\\" . $id . "\\server.properties", true);
+        return self::readPropertiesFile(self::joinPath($serverDir, $id, "server.properties"));
     }
     /**
      * Writes a servers server.properties file.
@@ -584,7 +498,7 @@ class mcservers{
 
         $serversDir = self::serverDir(); //Should be correct as serverinfo is an array
 
-        return self::writeIniFile($serversDir . "\\" . $id . "\\server.properties", $data);
+        return self::writeIniFile(self::joinPath($serversDir, $id, "server.properties"), $data);
     }
     /**
      * Edits a servers server.properties file, usefull for changing single settings.
@@ -624,6 +538,10 @@ class mcservers{
         if(isset($serverData['version'])){unset($serverData['version']);}
 
         $defaultServerData = self::serverTypeInfo($version['type'], $version['version'], $version['specialVersion']);
+        if(!is_array($defaultServerData)){
+            mklog(2, "Unknown server type " . $version['type']);
+            return false;
+        }
         unset($version);
         $defaultServerData['name'] = ucfirst($defaultServerData['version']['type']) . " Server " . date("Y-m-d H:i:s");
 
@@ -634,7 +552,7 @@ class mcservers{
         $server = 1;
         while($server < 999){
             $server = str_pad($server,3,"0",STR_PAD_LEFT);
-            if(is_dir($serversPath . "\\" . $server) || is_file($serversPath . "\\" . $server)){
+            if(file_exists(self::joinPath($serversPath, $server))){
                 $server ++;
             }
             else{
@@ -649,7 +567,7 @@ class mcservers{
 
         mklog(1, 'Creating server with id ' . $server);
 
-        $serverDir = $serversPath . "\\" . $server;
+        $serverDir = self::joinPath($serversPath, $server);
         
         if(!files::mkFolder($serverDir)){
             mklog(2, 'Failed to create server folder');
@@ -674,7 +592,7 @@ class mcservers{
         }
 
         if($serverData['spec']['hasEula']){
-            if(!files::mkFile($serverDir . "\\eula.txt", "eula=true")){
+            if(!files::mkFile(self::joinPath($serverDir, "eula.txt"), "eula=true")){
                 mklog(2, "Failed to write eula.txt");
                 return false;
             }
@@ -719,8 +637,8 @@ class mcservers{
         }
         
         if($serverData['spec']['hasPropertiesFile']){
-            if(!is_file($serverDir . "\\server.properties")){
-                files::mkFile($serverDir . "\\server.properties", "");
+            if(!is_file(self::joinPath($serverDir, "server.properties"))){
+                files::mkFile(self::joinPath($serverDir, "server.properties"), "");
             }
 
             $newProperties = [
@@ -773,7 +691,7 @@ class mcservers{
 
         $serverData['version'] = self::makeVersionInfo($version);
 
-        if($serverData['version']['type'] !== $version['type']){
+        if(!is_array($serverData['version']) || $serverData['version']['type'] !== $version['type']){
             return false;
         }
 
@@ -806,7 +724,9 @@ class mcservers{
 
             $jarName = basename($jarPath);
 
-            if(!files::copyFile($jarPath, $serverDir . "\\" . $jarName)){
+            // The same jar is already there when updating to the version the server already has.
+            $destination = self::joinPath($serverDir, $jarName);
+            if(!is_file($destination) && !files::copyFile($jarPath, $destination)){
                 mklog(2, "Failed to copy jar file");
                 return false;
             }
@@ -827,13 +747,55 @@ class mcservers{
         else{
             $serverData['run']['minJavaVersion'] = $minJavaVersion;
         }
-        if($minJavaVersion > 0){
-            if(self::whatJavaVersionIsInstalled() < $minJavaVersion){
-                mklog(2, "The installed java version does not meet the minimum requirements for " . $serverData['version']['type'] . " " . $serverData['version']['version'] . ", which requires Java " . $minJavaVersion);
-            }
+        // Install the Java the server needs now, rather than finding out when it is started.
+        if(self::javaExecutable($serverData, true) === null){
+            mklog(2, "The Java needed by " . $serverData['version']['type'] . " " . $serverData['version']['version'] . " is not installed" . (is_int($minJavaVersion) && $minJavaVersion > 0 ? ", it needs Java " . $minJavaVersion : ""));
         }
 
         return $serverData;
+    }
+    /**
+     * Finds the java executable a server runs with.
+     * Forge uses forge_installer's rules (old Forge versions only run on Java 8), other types use the oldest installed Java
+     * that is at least the server's minJavaVersion, or the java on PATH when the minimum is unknown.
+     *
+     * @param array $serverInfo The server information.
+     * @param boolean $autoInstall Install a suitable Java when none is installed.
+     * @return string|null The java executable, or null if a suitable Java is not installed.
+     */
+    private static function javaExecutable(array $serverInfo, bool $autoInstall=false):?string{
+        $type = $serverInfo['version']['type'] ?? '';
+        $version = (string) ($serverInfo['version']['version'] ?? '');
+
+        if($type === "forge"){
+            return forge_installer::javaExecutable($version, $autoInstall);
+        }
+
+        $minimum = $serverInfo['run']['minJavaVersion'] ?? 0;
+        if(!is_int($minimum) || $minimum < 1){
+            $java = e_java::path();
+            if($java === null && $autoInstall && e_java::install()){
+                $java = e_java::path();
+            }
+            return $java;
+        }
+
+        $java = e_java::path($minimum, true);
+        if($java === null && $autoInstall){
+            // The first long term support version that is new enough, e.g. 21 when 18 is the minimum.
+            $install = $minimum;
+            foreach([8, 11, 17, 21, 25] as $lts){
+                if($lts >= $minimum){
+                    $install = $lts;
+                    break;
+                }
+            }
+            mklog(1, ucfirst($type) . " $version needs Java $minimum or newer, installing Java $install");
+            if(e_java::install($install)){
+                $java = e_java::path($minimum, true);
+            }
+        }
+        return $java;
     }
     /**
      * Fills out the version information using the Getlatest data, see readme.
@@ -928,11 +890,8 @@ class mcservers{
      * @return integer The major java version that is installed or 0 on failure.
      */
     public static function whatJavaVersionIsInstalled():int{
-        $versionString = shell_exec("java --version");
-        if(preg_match('/(?:java|openjdk)\s+(?:version\s+)?"?(\d+)/', $versionString, $matches)){
-            return (int) $matches[1];
-        }
-        return 0;
+        // The java on PATH, servers themselves run with the Java they need, see javaExecutable().
+        return e_java::version();
     }
     /**
      * Lists the available update channels for a specific server type.
@@ -1109,7 +1068,8 @@ class mcservers{
             $lastParts = "";
             foreach($tagParts as $part){
                 if(substr($part, -1) === "\\"){
-                    $lastParts .= $part . substr($part, 0, -1);
+                    // "a\:b" is one argument "a:b"
+                    $lastParts .= substr($part, 0, -1) . ":";
                 }
                 else{
                     $tag[] = $lastParts . $part;
@@ -1131,24 +1091,31 @@ class mcservers{
             elseif($tag[0] === "serverdir" || $tag[0] === "serverdiresc"){
                 $replacement = $serverdir;
                 if($tag[0] === "serverdiresc"){
-                    $replacement = str_replace("\\","\\\\",$serverdir);
+                    // For use inside a single quoted PHP string.
+                    $replacement = str_replace(["\\", "'"], ["\\\\", "\\'"], $serverdir);
+                }
+            }
+            elseif($tag[0] === "ifwindows"){
+                // <ifwindows:a:b> is a on Windows and b anywhere else, e.g. Forge's win_args.txt and unix_args.txt.
+                if(count($tag) === 3){
+                    $replacement = PHP_OS_FAMILY === 'Windows' ? $tag[1] : $tag[2];
                 }
             }
             elseif($tag[0] === "file"){
-                if(isset($tag[1]) && is_file($serverdir . "\\" . $tag[1])){
-                    $contents = file_get_contents($serverdir . "\\" . $tag[1]);
+                if(isset($tag[1]) && is_file(self::joinPath($serverdir, $tag[1]))){
+                    $contents = file_get_contents(self::joinPath($serverdir, $tag[1]));
                     if(is_string($contents)){
                         $replacement = $contents;
                     }
                 }
             }
             elseif($tag[0] === "yamlfile" || $tag[0] === "tomlfile"){
-                if(isset($tag[1]) && is_file($serverdir . "\\" . $tag[1])){
+                if(isset($tag[1]) && is_file(self::joinPath($serverdir, $tag[1]))){
                     if($tag[0] === "yamlfile"){
-                        $contents = symfony_yaml_container::parseFile($serverdir . "\\" . $tag[1]);
+                        $contents = yaml::parseFile(self::joinPath($serverdir, $tag[1]));
                     }
                     else{
-                        $contents = yosymfony_toml_container::parseFile($serverdir . "\\" . $tag[1]);
+                        $contents = toml::parseFile(self::joinPath($serverdir, $tag[1]));
                     }
 
                     if(is_array($contents) && isset($tag[2])){
@@ -1278,13 +1245,13 @@ class mcservers{
             return file_get_contents($file);
         }
         elseif($format === "ini"){
-            return parse_ini_file($file, true);
+            return parse_ini_file($file, true, INI_SCANNER_RAW);
         }
         elseif($format === "yaml"){
-            return symfony_yaml_container::parseFile($file);
+            return yaml::parseFile($file);
         }
         elseif($format === "toml"){
-            return yosymfony_toml_container::parseFile($file);
+            return toml::parseFile($file);
         }
         
         return null;
@@ -1325,7 +1292,7 @@ class mcservers{
             if(!is_array($data)){
                 return false;
             }
-            $yaml = symfony_yaml_container::dump($data);
+            $yaml = yaml::dump($data);
             if(!is_string($yaml)){
                 return false;
             }
@@ -1335,7 +1302,7 @@ class mcservers{
             if(!is_array($data)){
                 return false;
             }
-            $toml = yosymfony_toml_container::arrayToToml($data);
+            $toml = toml::arrayToToml($data);
             if(empty($toml)){
                 return false;
             }
@@ -1417,7 +1384,7 @@ class mcservers{
             self::setServerInfo($id, $serverInfo);
         }
 
-        $settingFile = $serverDir . "\\" . $settingInfo['file'];
+        $settingFile = self::joinPath($serverDir, $settingInfo['file']);
 
         if(!is_file($settingFile) && $action !== "write"){
             return null;
@@ -1692,10 +1659,15 @@ class mcservers{
 
         while(true){
             self::$bypassCommunicatorRunRequrement = true;
-            foreach(self::$serverStats as $id => &$stats){
+            foreach(array_keys(self::$serverStats) as $id){
                 self::manager_run($id, "thisIsNotAnAction"); //get server to update info
 
-                if($stats['state'] === "stopped"){
+                // A server that was still starting when the manager was told to stop.
+                if(self::$serverStats[$id]['state'] === "online"){
+                    self::manager_run($id, "stop");
+                }
+
+                if(self::$serverStats[$id]['state'] === "stopped"){
                     unset(self::$serverStats[$id]);
                 }
             }
@@ -1975,7 +1947,7 @@ class mcservers{
         //Update logs here so newoutput is in order
         if($action === "getStats"){
             //Read log file for console
-            $logFile = $serverDir . "\\logs\\latest.log";
+            $logFile = self::joinPath($serverDir, "logs", "latest.log");
             if(is_file($logFile)){
                 $newLines = implode("\n", self::manager_readNewLogLines($logFile));
                 if(!empty($newLines)){
@@ -2012,7 +1984,7 @@ class mcservers{
 
                 $serverStats['newoutput'] .= self::manager_message(2, "Minecraft process closed (" . $exitCode . ")", $id);
 
-                $serverStats['lastStop'] = time::stamp();
+                $serverStats['lastStop'] = time();
                 $serverStats['pid'] = "unknown";
                 $serverStats['cpu'] = 0;
                 $serverStats['memory'] = 0;
@@ -2045,7 +2017,7 @@ class mcservers{
         if($serverStats['lastPingResult'] && $serverStats['state'] === "starting"){
             $rconrequired = false;
             if(isset($serverPropertiesFile['enable-rcon']) && !is_int($localServerStats['prerun'])){
-                if($serverPropertiesFile['enable-rcon']){
+                if($serverPropertiesFile['enable-rcon'] === "true"){
                     $rconrequired = true;
                 }
             }
@@ -2065,7 +2037,7 @@ class mcservers{
 
         if($action === "getStats"){
             //Read log file for console
-            $logFile = $serverDir . "\\logs\\latest.log";
+            $logFile = self::joinPath($serverDir, "logs", "latest.log");
             if(is_file($logFile)){
                 $newLines = implode("\n", self::manager_readNewLogLines($logFile));
                 if(!empty($newLines)){
@@ -2076,8 +2048,8 @@ class mcservers{
             //Get process usages
             if($serverStats['pid'] !== "unknown"){
                 if($processStats['running']){
-                    $serverStats['memory'] = system_api::getProcessMemoryUsage($serverStats['pid']);
-                    $serverStats['cpu'] = system_api::getProcessCpuUsage($serverStats['pid']);
+                    $serverStats['memory'] = sysenv::processMemory((int) $serverStats['pid']) ?? 0;
+                    $serverStats['cpu'] = sysenv::processCpuUsage((int) $serverStats['pid']) ?? 0;
                 }
             }
 
@@ -2099,31 +2071,25 @@ class mcservers{
                 ];
             }
 
-            if(isset($serverInfo['run']['minJavaVersion']) && is_int($serverInfo['run']['minJavaVersion'])){
-                if($serverInfo['run']['minJavaVersion'] > 0){
-                    $installedJavaVersion = self::whatJavaVersionIsInstalled();
-                    if($installedJavaVersion < 1){
-                        self::manager_message(2, "Failed to get the currently installed java version", $id);
-                    }
-                    elseif($serverInfo['run']['minJavaVersion'] > $installedJavaVersion){
-                        return [
-                            'success' => false,
-                            'error' => "The server requires java version " . $serverInfo['run']['minJavaVersion'] . ", which is not installed"
-                        ];
-                    }
-                }
-            }
-            else{
+            if(!isset($serverInfo['run']['minJavaVersion']) || !is_int($serverInfo['run']['minJavaVersion'])){
                 self::manager_message(2, "It is unknown what java version this server requires", $id);
+            }
+
+            $runString = self::manager_makeRunCommand($serverInfo, $serverDir);
+            if($runString === null){
+                $error = "The server needs " . (is_int($serverInfo['run']['minJavaVersion'] ?? null) && $serverInfo['run']['minJavaVersion'] > 0 ? "Java " . $serverInfo['run']['minJavaVersion'] . " or newer" : "Java") . ", which is not installed";
+                $serverStats['newoutput'] .= self::manager_message(3, $error, $id);
+                return [
+                    'success' => false,
+                    'error' => $error
+                ];
             }
 
             $descriptorspec[0] = ['pipe', 'r'];
             if(settings::read('hideServerStdx')){
-                $descriptorspec[1] = ['file', 'NUL', 'w'];
-                $descriptorspec[2] = ['file', 'NUL', 'w'];
+                $descriptorspec[1] = ['file', self::nullDevice(), 'w'];
+                $descriptorspec[2] = ['file', self::nullDevice(), 'w'];
             }
-
-            $runString = self::manager_makeRunCommand($serverInfo, $serverDir);
 
             $localServerStats['proc'] = proc_open(
                 $runString,
@@ -2208,7 +2174,7 @@ class mcservers{
 
             $backupName = (is_string($extra) && !empty($extra)) ? $extra : ((string) time());
 
-            $backupsPath = settings::read("backupsPath");
+            $backupsPath = self::settingPath("backupsPath");
             if(!is_string($backupsPath)){
                 return [
                     'success' => false,
@@ -2216,7 +2182,7 @@ class mcservers{
                 ];
             }
 
-            $backupNameFile = $backupsPath . "\\" . $id . "\\" . $backupName;
+            $backupNameFile = self::joinPath($backupsPath, $id, $backupName);
 
             if(@unlink($backupNameFile . ".json") || @unlink($backupNameFile . ".rar")){
                 mklog(1, 'Overwriting backup ' . $backupName . ' of server ' . $id);
@@ -2232,7 +2198,7 @@ class mcservers{
                 ];
             }
 
-            $latestBackups = json::readFile($backupsPath . "\\latestBackups.json", true, []);
+            $latestBackups = json::readFile(self::joinPath($backupsPath, "latestBackups.json"), true, []);
             if(!is_array($latestBackups)){
                 return [
                     'success' => false,
@@ -2242,24 +2208,24 @@ class mcservers{
 
             $latestBackups[$id] = $backupName;
 
-            if(!json::writeFile($backupsPath . "\\latestBackups.json", $latestBackups, true)){
+            if(!json::writeFile(self::joinPath($backupsPath, "latestBackups.json"), $latestBackups, true)){
                 return [
                     'success' => false,
                     'error' => "Failed to write latest backups list"
                 ];
             }
 
-            $command = e_winrar::dirToRarCmd($serverDir, $backupNameFile . ".rar");
+            $command = e_rar::createCmd($serverDir, $backupNameFile . ".rar");
             if(!is_string($command)){
                 return [
                     'success' => false,
-                    'error' => "Failed to get rar command"
+                    'error' => "Failed to get rar command, is RAR installed?"
                 ];
             }
 
             $localServerStats['backupProc'] = proc_open(
                 $command,
-                [0 => ['pipe', 'r'], 1 => ['file', 'NUL', 'w']],
+                [0 => ['pipe', 'r'], 1 => ['file', self::nullDevice(), 'w']],
                 $backupProcessPipes
             );
 
@@ -2278,8 +2244,10 @@ class mcservers{
             ];
         }
         elseif($action === "kill"){
+            // proc_terminate only stops the process proc_open started, on Windows that is cmd.exe and Java would keep running,
+            // so stop the whole process tree.
             if(is_resource($localServerStats['proc'])){
-                if(proc_terminate($localServerStats['proc'])){
+                if((is_int($processStats['pid']) && sysenv::killProcess($processStats['pid'], true)) || proc_terminate($localServerStats['proc'])){
                     return [
                         'success' => true
                     ];
@@ -2292,7 +2260,7 @@ class mcservers{
                 }
             }
             if(is_resource($localServerStats['backupProc'])){
-                if(proc_terminate($localServerStats['backupProc'])){
+                if((is_int($backupProcessStats['pid']) && sysenv::killProcess($backupProcessStats['pid'], true)) || proc_terminate($localServerStats['backupProc'])){
                     return [
                         'success' => true
                     ];
@@ -2326,7 +2294,7 @@ class mcservers{
         //Rcon ping
         self::$serverStats[$id]['lastRconPingResult'] = false;
         if(isset($serverPropertiesFile['enable-rcon']) && !(isset(self::$localServerStats[$id]['prerun']) && is_int(self::$localServerStats[$id]['prerun']))){
-            if($serverPropertiesFile['enable-rcon']){
+            if($serverPropertiesFile['enable-rcon'] === "true"){
                 if(isset($serverPropertiesFile['rcon.port'])){
                     self::$serverStats[$id]['lastRconPingResult'] = network::ping("localhost", $serverPropertiesFile['rcon.port'], 0.100);
                 }
@@ -2438,7 +2406,12 @@ class mcservers{
 
         return $newLines;
     }
-    private static function manager_makeRunCommand(array $serverInfo, string $serverDir):string{
+    /**
+     * Builds the command that starts a server.
+     *
+     * @return string|null The command, or null if the Java the server needs is not installed.
+     */
+    private static function manager_makeRunCommand(array $serverInfo, string $serverDir):?string{
         $run = &$serverInfo['run'];
         $versions = &$serverInfo['version'];
 
@@ -2446,7 +2419,13 @@ class mcservers{
             return self::tagServerInfo($run['customArgs'], $versions, $serverDir);
         }
 
-        $command = "java ";
+        $java = self::javaExecutable($serverInfo, false);
+        if($java === null){
+            return null;
+        }
+
+        // exec: on Linux the shell proc_open runs the command in becomes Java, so the process mcservers holds is Java itself.
+        $command = (PHP_OS_FAMILY === 'Windows' ? "" : "exec ") . cmd::arg($java) . " ";
 
         if($run['maxMem'] > 0){
             $command .= "-Xmx" . $run['maxMem'] . "M ";
@@ -2455,10 +2434,13 @@ class mcservers{
             $command .= "-Xms" . $run['minMem'] . "M ";
         }
 
-        $command .= self::tagServerInfo($run['customArgs'], $versions, $serverDir) . " ";
+        $customArgs = trim(self::tagServerInfo($run['customArgs'], $versions, $serverDir));
+        if($customArgs !== ""){
+            $command .= $customArgs . " ";
+        }
 
         if(is_string($run['jarFile']) && !empty($run['jarFile'])){
-            $command .= "-jar \"" . self::tagServerInfo($run['jarFile'], $versions, $serverDir) . "\" ";
+            $command .= "-jar " . cmd::arg(self::tagServerInfo($run['jarFile'], $versions, $serverDir)) . " ";
         }
 
         if($run['hideGui']){
@@ -2518,13 +2500,13 @@ class mcservers{
             return false;
         }
 
-        $backupsPath = settings::read("backupsPath");
+        $backupsPath = self::settingPath("backupsPath");
         if(!is_string($backupsPath)){
             mklog(2, "Failed to read backupsPath setting, backup not created");
             return false;
         }
 
-        $backupNameFile = $backupsPath . "\\" . $id . "\\" . $backupName;
+        $backupNameFile = self::joinPath($backupsPath, $id, $backupName);
 
         if((is_file($backupNameFile . ".json") || is_file($backupNameFile . ".rar")) && !$overwrite){
             mklog(2,'The backup ' . $backupName . ' for server ' . $id . ' already exists, backup not created');
@@ -2606,7 +2588,7 @@ class mcservers{
      * @return boolean Indicates success.
      */
     public static function addMainServer(string $id):bool{
-        if(self::validateId($id,false)){
+        if(!self::validateId($id,false)){
             return false;
         }
 
@@ -2614,6 +2596,10 @@ class mcservers{
         if(!is_array($servers)){
             mklog(1, "Main servers list doesnt exist, creating it");
             $servers = [];
+        }
+
+        if(in_array($id, $servers)){
+            return true;
         }
 
         $servers[] = $id;
@@ -2643,7 +2629,7 @@ class mcservers{
             }
         }
         
-        return settings::set('mainServers', $servers, true);
+        return settings::set('mainServers', array_values($servers), true);
     }
     /**
      * Sends a minecraft server console command to a server.
@@ -2714,12 +2700,12 @@ class mcservers{
             return false;
         }
 
-        if(!files::ensureFolder($serversDir . "\\deleted")){
+        if(!files::ensureFolder(self::joinPath($serversDir, "deleted"))){
             mklog(2, 'Failed to make deleted folder');
             return false;
         }
 
-        if(!rename($serversDir . "\\" . $id,$serversDir . "\\deleted\\" . $id . "-" . time::stamp())){
+        if(!rename(self::joinPath($serversDir, $id), self::joinPath($serversDir, "deleted", $id . "-" . time()))){
             mklog(2, 'Failed to move server ' . $id . ' to deleted folder');
             return false;
         }
@@ -2769,7 +2755,7 @@ class mcservers{
      * @return string|false The directory on success or false on failure.
      */
     public static function serverDir(string $id=""):string|false{
-        $path = settings::read('serversPath');
+        $path = self::settingPath('serversPath');
         if(!is_string($path)){
             return false;
         }
@@ -2787,10 +2773,60 @@ class mcservers{
             if(!self::validateId($id, true)){
                 return false;
             }
-            $path .= "\\" . $id;
+            $path = self::joinPath($path, $id);
         }
 
         return $path;
+    }
+    /**
+     * Joins path parts with the separator for this OS, also converting separators inside the parts,
+     * so "%worldname%/datapacks" and "logs\latest.log" from config files work on both Windows and Linux.
+     */
+    private static function joinPath(string ...$parts):string{
+        $path = implode(DIRECTORY_SEPARATOR, array_filter($parts, fn($part) => $part !== ""));
+        return str_replace(['\\', '/'], DIRECTORY_SEPARATOR, $path);
+    }
+    /**
+     * Reads a path setting, a setting saved on Windows with backslashes still works on Linux.
+     */
+    private static function settingPath(string $settingName):string|false{
+        $path = settings::read($settingName);
+        if(!is_string($path) || $path === ""){
+            return false;
+        }
+        return self::joinPath($path);
+    }
+    private static function nullDevice():string{
+        return PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+    }
+    /**
+     * Reads a server.properties file, every value is the text in the file, e.g. "true", not converted like parse_ini_file does
+     * (parse_ini_file turns true into "1" and false into "", which Minecraft reads back as false).
+     *
+     * @return array|false The properties, or false if the file could not be read.
+     */
+    private static function readPropertiesFile(string $file):array|false{
+        $lines = @file($file, FILE_IGNORE_NEW_LINES);
+        if(!is_array($lines)){
+            return false;
+        }
+
+        $properties = [];
+        foreach($lines as $line){
+            $line = ltrim(rtrim($line, "\r"));
+            if($line === "" || $line[0] === "#" || $line[0] === "!"){
+                continue;
+            }
+
+            $equals = strpos($line, "=");
+            if($equals === false){
+                continue;
+            }
+
+            $properties[rtrim(substr($line, 0, $equals))] = ltrim(substr($line, $equals + 1));
+        }
+
+        return $properties;
     }
     //Server process
     /**
@@ -2800,22 +2836,24 @@ class mcservers{
      * @return string The pid of the bottom java process, or "unknown" on failure.
      */
     public static function getRootJavaProcess(string|int $pid):string{
-        $childProcesses = system_api::getProcessChildProcesses($pid);
-        if(count($childProcesses)>0){
-            foreach($childProcesses as $name => $pid){
-                if($name === "java.exe"){
-                    $childs = system_api::getProcessChildProcesses($pid);
-                    if(count($childs) === 0){
-                        return (string) $pid;
-                    }
-                    else{
-                        return self::getRootJavaProcess($pid);
-                    }
-                }
+        $pid = (int) $pid;
+
+        // On Windows proc_open starts cmd.exe, which starts java.exe. On Linux the run command uses exec, so it is Java itself.
+        foreach(sysenv::childProcesses($pid) as $childPid => $name){
+            if(self::isJavaProcessName($name)){
+                $deeper = self::getRootJavaProcess($childPid);
+                return $deeper !== "unknown" ? $deeper : (string) $childPid;
             }
         }
 
+        if(self::isJavaProcessName(sysenv::processName($pid) ?? "")){
+            return (string) $pid;
+        }
+
         return "unknown";
+    }
+    private static function isJavaProcessName(string $name):bool{
+        return in_array(strtolower($name), ["java", "java.exe", "javaw.exe"], true);
     }
     /**
      * Gets the generated start command used to start the minecraft server.
@@ -2834,7 +2872,7 @@ class mcservers{
             return false;
         }
 
-        return self::manager_makeRunCommand($serverInfo, $serverDir);
+        return self::manager_makeRunCommand($serverInfo, $serverDir) ?? false;
     }
     //Content
     /**
@@ -2847,23 +2885,33 @@ class mcservers{
      * @return string A text response that starts with "Success" on success.
      */
     public static function addModrinthContentToServer(string $id, string $projectId, string $versionId, string $type):string{
+        if(!self::validateId($id, false)){
+            return "Failed.\nInvalid server id.";
+        }
         $info = self::serverInfo($id);
+        if(!is_array($info)){
+            return "Failed.\nUnable to read server info.";
+        }
 
-        $types = ["mod","modpack","plugin","resourcepack","datapack"];
-
-        if(!in_array($type,$types)){
+        if($type === "modpack"){
+            return "Failed.\nModpacks cannot be added to an existing server.";
+        }
+        if(!in_array($type, ["mod","plugin","resourcepack","datapack"])){
             return "Failed.\nIncorrect content type.";
         }
-        
-        $type1 = $type;
-        if($type === "modpack"){
-            $type1 = "mod";
-        }
-        if($info['capabilities']['allow' . ucfirst($type1) . 's'] !== true){
-            return "Failed.\nServer does not allow " . $type1 . "s.";
+
+        if(($info['abilities'][$type . 's'] ?? false) !== true){
+            return "Failed.\nServer does not allow " . $type . "s.";
         }
 
-        $results = modrinth_api::downloadFile($projectId, $versionId, $info['version']['version'], $info['version']['type']);
+        // The loader used to pick dependency versions, the same ones the website lists versions with.
+        $loader = match($type){
+            "resourcepack" => "minecraft",
+            "datapack" => "datapack",
+            default => $info['version']['type']
+        };
+
+        $results = modrinth_api::downloadFile($projectId, $versionId, $info['version']['version'], $loader);
 
         if(!is_array($results) || empty($results)){
             return "Failed.\nNo results returned or dependency incompatible with server.";
@@ -2871,7 +2919,7 @@ class mcservers{
 
         //Pre go through and check if types are compatible
         foreach($results as $result){
-            if($info['abilities'][ucfirst($result['type']) . 's'] !== true){
+            if(($info['abilities'][$result['type'] . 's'] ?? false) !== true){
                 return "Failed.\nDependency error.\n Server does not allow " . $result['type'] . "s.";
             }
         }
@@ -2900,13 +2948,14 @@ class mcservers{
                     return "Partially succeded.\nFailed to get server directory while saving resourcepack attributions";
                 }
 
-                if(!json::writeFile($serverDir . "\\server.properties.resourcepack.json", ["custom"=>false,"projectId"=>$result["projectId"],"versionId"=>$result["versionId"]])){
+                if(!json::writeFile(self::joinPath($serverDir, "server.properties.resourcepack.json"), ["custom"=>false,"projectId"=>$result["projectId"],"versionId"=>$result["versionId"]], true)){
                     return "Partially succeded.\nFailed to save resourcepack attributions";
                 }
             }
             elseif(is_string($destination)){
-                if(files::copyFile($result["file"], $destination)){
-                    if(!json::writeFile($destination . ".json", ["custom"=>false,"projectId"=>$result["projectId"],"versionId"=>$result["versionId"]])){
+                // Already there when the same version is added again.
+                if(is_file($destination) || files::copyFile($result["file"], $destination)){
+                    if(!json::writeFile($destination . ".json", ["custom"=>false,"projectId"=>$result["projectId"],"versionId"=>$result["versionId"]], true)){
                         return "Failed halfway.\nUnable to save attributions for file:\n" . $fileName;
                     }
                 }
@@ -2939,7 +2988,7 @@ class mcservers{
         }
         
         $array = [];
-        $destination = self::getTypeDestination($id, $type, "\\*");
+        $destination = self::getTypeDestination($id, $type, "*");
         if(!is_string($destination)){
             return false;
         }
@@ -2955,7 +3004,7 @@ class mcservers{
 
             $serverDir = self::serverDir($id);
             if(is_string($serverDir)){
-                $resourcepackJson = $serverDir . "\\server.properties.resourcepack.json";
+                $resourcepackJson = self::joinPath($serverDir, "server.properties.resourcepack.json");
                 if(is_file($resourcepackJson)){
                     if(isset($arrayFileNameKey)){
                         $array[$arrayFileNameKey] = json::readFile($resourcepackJson, false, []);
@@ -2969,6 +3018,10 @@ class mcservers{
         else{
             $contentFiles = glob($destination);
             foreach($contentFiles as $contentFile){
+                // Skip the attribution files saved next to content added from Modrinth.
+                if(str_ends_with($contentFile, ".json") && file_exists(substr($contentFile, 0, -5))){
+                    continue;
+                }
                 $arrayFileNameKey = basename($contentFile);
                 $jsonFile = $contentFile . ".json";
                 if(is_file($jsonFile)){
@@ -3027,7 +3080,7 @@ class mcservers{
             return "server.properties";
         }
 
-        $destination = $serverDir . '\\' . $info['abilities'][$type . 'sFolder'] . '\\' . $fileName;
+        $destination = self::joinPath($serverDir, $info['abilities'][$type . 'sFolder'], $fileName);
 
         if(strpos($destination, "%worldname%") !== false){
             $replacement = "world";

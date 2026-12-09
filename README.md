@@ -1,5 +1,9 @@
 # mcservers
-This is a package for PHP-CLI that is able to manage local minecraft servers.
+This is a package for PHP-CLI that is able to manage local minecraft servers on Windows and Linux (Ubuntu).
+<br>
+
+Each server runs with the Java it needs, installed through the e_java package when the server is created or updated: Forge uses forge_installer's rules (old Forge only runs on Java 8),
+other types use the oldest installed Java that is at least the server's minJavaVersion. Backups need RAR, which the e_rar package can install (on Ubuntu that is RARLAB's rar from apt).
 <br>
 
 For function documentation see https://www.tomgriffiths.net/php-cli/docs/packages/mcservers.html.
@@ -51,7 +55,8 @@ If a replacement doesnt exist or the number of expected arguments is wrong, it w
 | specialversion | The special version of the minecraft server.                                                                                                      | none                                 | &lt;specialversion&gt;                                               | 110                                                  |
 | channel        | The channel that is currently being used to get server update information.                                                                        | none                                 | &lt;channel&gt;                                                      | STABLE                                               |
 | serverdir      | The directory of the minecraft server.                                                                                                            | none                                 | &lt;serverdir&gt;                                                    | C:\\MyServers\\001                                   |
-| serverdiresc   | The directory of the minecraft server but backslashes are escaped for use within code.                                                            | none                                 | &lt;serverdiresc&gt;                                                 | C:\\\\MyServers\\\\001                               |
+| serverdiresc   | The directory of the minecraft server but backslashes and single quotes are escaped for use within single quoted code strings.                    | none                                 | &lt;serverdiresc&gt;                                                 | C:\\\\MyServers\\\\001                               |
+| ifwindows      | The first argument on Windows and the second anywhere else.                                                                                       | Windows value, other value           | &lt;ifwindows:win:unix&gt;_args.txt                                 | unix_args.txt (on Linux)                             |
 | file           | Reads a file relative to the servers directory, requires that the file exists to work.                                                            | file path                            | &lt;file:logs\latest.log&gt;                                         | [13:58:25] [ServerMain/INFO]: Loaded 1470 recipes... |
 | yamlfile       | Reads a value from inside a yaml file relative to the servers directory, the value has to be of type bool, string, int or float (double) to work. | file path, settings style value name | &lt;yamlfile:config\paper-global.yml:chunk-system/worker-threads&gt; | -1                                                   |
 | tomlfile       | Reads a value from inside a toml file relative to the servers directory, the value has to be of type bool, string, int or float (double) to work. | file path, settings style value name | &lt;tomlfile:velocity.toml:bind&gt;                                  | 0.0.0.0:25565                                        |
@@ -92,7 +97,7 @@ Server data is the information stored in the mcserversInfo.json file that is in 
     - **jarFile**: A string specifying the jar file to run to start the server, only change this if you know what you are doing.
     - **customArgsOverwriteRun**: A boolean specifying weather the customArgs overwrite the regular run command, if true the customArgs is run as a command rather than passed as jvm arguments.
     - **customArgs**: A string specifying custom jvm arguments or a custom command, see customArgsOverwriteRun.
-    - **minJavaVersion**: An integer specifying the minimum major java version a server requires to run, do not change this unless you have good reason to and know what you are doing.
+    - **minJavaVersion**: An integer specifying the minimum major java version a server requires to run, the server runs with the oldest installed Java that is at least this version, do not change this unless you have good reason to and know what you are doing.
     - **stopCommand**: A string specifying the command sent to the minecraft server to get it to stop.
 - **setup**: An array containing information on how to set up and update the server.
     - **jarPathFunction**: A string/boolean containing some code that returns where mcservers can find the correct jar file that should be put into the servers folder or false if there is no code to run.
