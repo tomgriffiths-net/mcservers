@@ -1,6 +1,6 @@
 {
     "id": "mcservers",
-    "version": "1.24.0",
+    "version": "1.25.0",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
@@ -60,5 +60,5 @@
         "ubuntu"
     ],
     "architectures": [],
-    "description": "Works on Ubuntu, picks the right Java for each server"
+    "description": ""
 }

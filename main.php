@@ -7,6 +7,10 @@ class mcservers{
     private static $serverStats = [];
     private static $serverPropertiesCache = [];
     private static $bypassCommunicatorRunRequrement = false;
+    private static $backupJobs = [];         // server id => backup job, done one at a time in the order they were asked for
+    private static $backupResults = [];      // server id => how its last backup job went
+    private static $lastAutoBackupCheck = 0;
+    private static $invalidBackupTimeWarned = [];
     //CLI functions
     /**
      * @internal
@@ -33,6 +37,36 @@ class mcservers{
         }
 
         self::checkJavaVersionsOfOldServers();
+        self::addAutoBackupSettingsToOldServers();
+    }
+    /**
+     * Gives servers made before automatic backups existed the default autoBackup settings, so they can be seen and changed in mcserversInfo.json.
+     */
+    private static function addAutoBackupSettingsToOldServers():void{
+        $servers = self::allServers();
+        if(!is_array($servers)){
+            return;
+        }
+
+        $added = 0;
+        foreach($servers as $id){
+            $serverData = self::serverInfo($id);
+            if(!is_array($serverData) || array_key_exists('autoBackup', $serverData)){
+                continue;
+            }
+
+            $serverData['autoBackup'] = self::autoBackupDefaults();
+            if(!self::setServerInfo($id, $serverData)){
+                mklog(2, "Failed to add the autoBackup settings to server " . $id);
+                continue;
+            }
+            $added++;
+        }
+
+        if($added){
+            $defaults = self::autoBackupDefaults();
+            mklog(1, "Turned on daily automatic backups at " . $defaults['time'] . " for " . $added . " server" . ($added === 1 ? "" : "s") . ", change autoBackup in a server's mcserversInfo.json to change or turn them off");
+        }
     }
     /**
      * Works out which Java servers made before exactJavaVersion existed should run on, once for each server.
@@ -185,7 +219,7 @@ class mcservers{
                             }
                         }
                         elseif($lines[2] === "backup"){
-                            $backupName = time();
+                            $backupName = "";
                             if(isset($lines[3])){
                                 $lines[3] = strtolower($lines[3]);
                                 if(preg_match("/^[a-z0-9]+$/", $lines[3]) === 1){
@@ -1797,6 +1831,13 @@ class mcservers{
 
             self::manager_run($id, "thisIsNotAnAction"); //get server to update info
         }
+
+        if(time() - self::$lastAutoBackupCheck >= 30){
+            self::$lastAutoBackupCheck = time();
+            self::manager_scheduleAutoBackups();
+        }
+        self::manager_runBackupJobs();
+
         self::$bypassCommunicatorRunRequrement = false;
     }
     /**
@@ -2030,6 +2071,9 @@ class mcservers{
                 "pipes" => [],
                 "backupProc" => null,
                 "backupPipes" => [],
+                "backupName" => null,
+                "backupFile" => null,
+                "lastBackupExit" => null,
                 "prerun" => false
             ];
         }
@@ -2163,8 +2207,10 @@ class mcservers{
                 }
                 $backupExitCode = proc_close($localServerStats['backupProc']);
                 $localServerStats['backupProc'] = null;
+                $localServerStats['lastBackupExit'] = $backupExitCode;
                 $serverStats['newoutput'] .= self::manager_message(($backupExitCode ? 3 : 1), "Backup process closed (" . $backupExitCode . ")", $id);
                 $serverStats['state'] = "stopped";
+                self::manager_backupProcessFinished($id, $backupExitCode === 0);
             }
         }
 
@@ -2199,15 +2245,6 @@ class mcservers{
         //////////
 
         if($action === "getStats"){
-            //Read log file for console
-            $logFile = self::joinPath($serverDir, "logs", "latest.log");
-            if(is_file($logFile)){
-                $newLines = implode("\n", self::manager_readNewLogLines($logFile));
-                if(!empty($newLines)){
-                    $serverStats['newoutput'] .= $newLines . "\n";
-                }
-            }
-
             //Get process usages
             if($serverStats['pid'] !== "unknown"){
                 if($processStats['running']){
@@ -2286,6 +2323,7 @@ class mcservers{
             $serverStats['newoutput'] .= self::manager_message(1, "Started Minecraft server process", $id);
             $serverStats['state'] = "starting";
             $serverStats['lastStart'] = time();
+            self::setAutoBackupState($id, "usedSinceBackup", true);
 
             return [
                 'success' => true
@@ -2347,7 +2385,13 @@ class mcservers{
                 ];
             }
 
-            $backupName = (is_string($extra) && !empty($extra)) ? $extra : ((string) time());
+            $backupName = (is_string($extra) && $extra !== "") ? $extra : self::backupName("manual");
+            if(!self::validBackupName($backupName)){
+                return [
+                    'success' => false,
+                    'error' => "Invalid backup name"
+                ];
+            }
 
             $backupsPath = self::settingPath("backupsPath");
             if(!is_string($backupsPath)){
@@ -2359,34 +2403,18 @@ class mcservers{
 
             $backupNameFile = self::joinPath($backupsPath, $id, $backupName);
 
-            if(@unlink($backupNameFile . ".json") || @unlink($backupNameFile . ".rar")){
+            // The .json is from older versions, which saved the server's settings next to the rar as well as in it.
+            if(@unlink($backupNameFile . ".rar") | @unlink($backupNameFile . ".json")){
                 mklog(1, 'Overwriting backup ' . $backupName . ' of server ' . $id);
             }
             else{
                 mklog(1, 'Creating backup ' . $backupName . ' of server ' . $id);
             }
 
-            if(!json::writeFile($backupNameFile . ".json", [$id => $serverInfo])){
+            if(!files::ensureFolder(dirname($backupNameFile))){
                 return [
                     'success' => false,
-                    'error' => "Failed to save backup info file"
-                ];
-            }
-
-            $latestBackups = json::readFile(self::joinPath($backupsPath, "latestBackups.json"), true, []);
-            if(!is_array($latestBackups)){
-                return [
-                    'success' => false,
-                    'error' => "Failed to read latest backups list"
-                ];
-            }
-
-            $latestBackups[$id] = $backupName;
-
-            if(!json::writeFile(self::joinPath($backupsPath, "latestBackups.json"), $latestBackups, true)){
-                return [
-                    'success' => false,
-                    'error' => "Failed to write latest backups list"
+                    'error' => "Failed to create the backups folder"
                 ];
             }
 
@@ -2401,7 +2429,7 @@ class mcservers{
             $localServerStats['backupProc'] = proc_open(
                 $command,
                 [0 => ['pipe', 'r'], 1 => ['file', self::nullDevice(), 'w']],
-                $backupProcessPipes
+                $localServerStats['backupPipes']
             );
 
             if(!is_resource($localServerStats['backupProc'])){
@@ -2412,10 +2440,45 @@ class mcservers{
                 ];
             }
 
-            $serverStats['newoutput'] .= self::manager_message(1, "Backup process started", $id);
+            $localServerStats['backupName'] = $backupName;
+            $localServerStats['backupFile'] = $backupNameFile . ".rar";
+
+            $serverStats['newoutput'] .= self::manager_message(1, "Backup process started (" . $backupName . ")", $id);
             $serverStats['state'] = "backup";
             return [
                 'success' => true,
+                'name' => $backupName
+            ];
+        }
+        elseif($action === "queueBackup"){
+            // A backup that stops the server first if it is running (warning the players), and starts it again afterwards.
+            $name = (is_array($extra) && is_string($extra['name'] ?? null) && $extra['name'] !== "") ? $extra['name'] : self::backupName("manual");
+            $warnSeconds = (is_array($extra) && is_int($extra['warnSeconds'] ?? null)) ? max(0, $extra['warnSeconds']) : 10;
+            if(!self::validBackupName($name)){
+                return [
+                    'success' => false,
+                    'error' => "Invalid backup name"
+                ];
+            }
+            if(isset(self::$backupJobs[$id])){
+                return [
+                    'success' => false,
+                    'error' => "A backup of this server is already waiting or in progress"
+                ];
+            }
+
+            self::$backupJobs[$id] = self::newBackupJob($name, false, $warnSeconds);
+            $serverStats['newoutput'] .= self::manager_message(1, "Backup " . $name . " queued", $id);
+            return [
+                'success' => true,
+                'name' => $name
+            ];
+        }
+        elseif($action === "backupStatus"){
+            return [
+                'success' => true,
+                'job' => isset(self::$backupJobs[$id]) ? ['name' => self::$backupJobs[$id]['name'], 'phase' => self::$backupJobs[$id]['phase'], 'auto' => self::$backupJobs[$id]['auto']] : null,
+                'lastResult' => self::$backupResults[$id] ?? null
             ];
         }
         elseif($action === "kill"){
@@ -2677,6 +2740,423 @@ class mcservers{
         return $states;
     }
 
+    //Backups
+    /**
+     * The automatic backup settings a server gets when its mcserversInfo.json doesn't say otherwise.
+     * - enabled: whether the server is backed up automatically.
+     * - time: the time of day, 24 hour "HH:MM" in this computer's time zone.
+     * - keep: how many automatic backups to keep: the newest of each of the last daily days, then the newest of each of the weekly
+     *   weeks (Monday to Sunday) before those, then of the monthly months before those, see autoBackupsToKeep(). Backups made by hand are never deleted.
+     * - maxSizeGB: the most space the server's automatic backups may use together, the oldest are deleted to stay under it, 0 for no limit.
+     * - skipIfUnused: don't back up a server that hasn't been started since its last backup.
+     * - warnPlayersMinutes: how long players are warned before a running server is stopped for the backup.
+     *
+     * @return array The default settings.
+     */
+    public static function autoBackupDefaults():array{
+        return [
+            "enabled" => true,
+            "time" => "04:00",
+            "keep" => [
+                "daily" => 3,
+                "weekly" => 1,
+                "monthly" => 0
+            ],
+            "maxSizeGB" => 0,
+            "skipIfUnused" => true,
+            "warnPlayersMinutes" => 5
+        ];
+    }
+    /**
+     * A server's automatic backup settings, with defaults for anything it doesn't set.
+     */
+    private static function autoBackupSettings(array $serverInfo):array{
+        $settings = self::autoBackupDefaults();
+        if(isset($serverInfo['autoBackup']) && is_array($serverInfo['autoBackup'])){
+            $settings = array_replace_recursive($settings, $serverInfo['autoBackup']);
+        }
+        return $settings;
+    }
+    /**
+     * A backup name made from the time, e.g. auto-2026-12-11_04-00-00.
+     */
+    private static function backupName(string $kind):string{
+        return $kind . "-" . date("Y-m-d_H-i-s");
+    }
+    private static function validBackupName(string $name):bool{
+        return preg_match('/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/', $name) === 1;
+    }
+    /**
+     * When an automatic backup was made, from its name, or null if the name isn't one.
+     */
+    private static function autoBackupTime(string $name):?int{
+        if(preg_match('/^auto-(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})(?:-(\d{2}))?$/', $name, $m) !== 1){
+            return null;
+        }
+        $time = mktime((int) $m[4], (int) $m[5], (int) ($m[6] ?? 0), (int) $m[2], (int) $m[3], (int) $m[1]);
+        return $time === false ? null : $time;
+    }
+    /**
+     * The most recent time a daily backup at a time of day was due, or null if the time isn't "HH:MM".
+     */
+    private static function lastAutoBackupSlot(string $timeOfDay, ?int $now=null):?int{
+        if(preg_match('/^(\d{1,2}):(\d{2})$/', trim($timeOfDay), $m) !== 1 || (int) $m[1] > 23 || (int) $m[2] > 59){
+            return null;
+        }
+        $now = $now ?? time();
+        $slot = mktime((int) $m[1], (int) $m[2], 0, (int) date("n", $now), (int) date("j", $now), (int) date("Y", $now));
+        if($slot > $now){
+            $slot = mktime((int) $m[1], (int) $m[2], 0, (int) date("n", $now), (int) date("j", $now) - 1, (int) date("Y", $now));
+        }
+        return $slot;
+    }
+    /**
+     * Picks which automatic backups to keep: the newest backup of each of the last few days, then the newest of each of the
+     * weeks before those, then of the months before those. Each only counts backups the one before didn't already keep,
+     * so 3 daily and 1 weekly always keeps 4 backups, the weekly one being 3 to 9 days old. The newest is always kept.
+     *
+     * @param array $backups Backup name => unix time it was made.
+     * @param array $keep How many to keep: ['daily' => 3, 'weekly' => 1, 'monthly' => 0].
+     * @return array The names of the backups to keep.
+     */
+    public static function autoBackupsToKeep(array $backups, array $keep):array{
+        arsort($backups);
+        $kept = [];
+
+        foreach([['daily', 'Y-m-d'], ['weekly', 'o-W'], ['monthly', 'Y-m']] as [$tier, $format]){
+            $count = max(0, (int) ($keep[$tier] ?? 0));
+            $added = 0;
+            $lastPeriod = null;
+            foreach($backups as $name => $time){
+                if($added >= $count){
+                    break;
+                }
+                // Only the newest backup of each day, week or month.
+                $period = date($format, $time);
+                if($period === $lastPeriod){
+                    continue;
+                }
+                $lastPeriod = $period;
+
+                if(!isset($kept[$name])){
+                    $kept[$name] = true;
+                    $added++;
+                }
+            }
+        }
+
+        if(!empty($backups)){
+            $kept[array_key_first($backups)] = true;
+        }
+
+        return array_map('strval', array_keys($kept));
+    }
+    /**
+     * Deletes a server's automatic backups that its keep and maxSizeGB settings don't keep. Backups made by hand are never deleted.
+     */
+    private static function pruneAutoBackups(string $id, array $settings):void{
+        $backupsPath = self::settingPath("backupsPath");
+        if(!is_string($backupsPath)){
+            return;
+        }
+        $dir = self::joinPath($backupsPath, $id);
+
+        $backups = [];
+        $sizes = [];
+        foreach(glob(self::joinPath($dir, "auto-*.rar")) ?: [] as $file){
+            $name = basename($file, ".rar");
+            $time = self::autoBackupTime($name);
+            if($time !== null){
+                $backups[$name] = $time;
+                $sizes[$name] = (int) @filesize($file);
+            }
+        }
+
+        $keep = self::autoBackupsToKeep($backups, is_array($settings['keep'] ?? null) ? $settings['keep'] : []);
+
+        // Over the size limit, the oldest kept backups go too, but never the newest.
+        $limit = is_numeric($settings['maxSizeGB'] ?? null) ? (float) $settings['maxSizeGB'] * 1024 ** 3 : 0;
+        if($limit > 0){
+            usort($keep, fn($a, $b) => $backups[$a] <=> $backups[$b]);
+            $total = array_sum(array_map(fn($name) => $sizes[$name], $keep));
+            while($total > $limit && count($keep) > 1){
+                $total -= $sizes[array_shift($keep)];
+            }
+        }
+
+        foreach(array_keys($backups) as $name){
+            $name = (string) $name;
+            if(in_array($name, $keep, true)){
+                continue;
+            }
+            $file = self::joinPath($dir, $name);
+            if(@unlink($file . ".rar")){
+                @unlink($file . ".json");
+                mklog(1, "Deleted old automatic backup " . $name . " of server " . $id);
+            }
+            else{
+                mklog(2, "Failed to delete old automatic backup " . $name . " of server " . $id);
+            }
+        }
+    }
+    /**
+     * Reads the automatic backup state: for each server, the last time a backup was due (lastSlot) and whether it has been started since its last backup.
+     */
+    private static function autoBackupState():array{
+        $backupsPath = self::settingPath("backupsPath");
+        if(!is_string($backupsPath)){
+            return [];
+        }
+        $state = json::readFile(self::joinPath($backupsPath, "autoBackups.json"), true, []);
+        return is_array($state) ? $state : [];
+    }
+    private static function setAutoBackupState(string $id, string $key, mixed $value):void{
+        $backupsPath = self::settingPath("backupsPath");
+        if(!is_string($backupsPath)){
+            return;
+        }
+        $file = self::joinPath($backupsPath, "autoBackups.json");
+        $state = json::readFile($file, true, []);
+        if(!is_array($state)){
+            $state = [];
+        }
+        if(array_key_exists($key, $state[$id] ?? []) && $state[$id][$key] === $value){
+            return;
+        }
+        $state[$id][$key] = $value;
+        if(!json::writeFile($file, $state, true)){
+            mklog(2, "Failed to save the automatic backup state");
+        }
+    }
+    private static function newBackupJob(string $name, bool $auto, int $warnSeconds):array{
+        return [
+            'name' => $name,
+            'auto' => $auto,
+            'warnSeconds' => $warnSeconds,
+            'phase' => "waiting",    // waiting, warning, stopping, backup
+            'phaseSince' => time(),
+            'stopAt' => 0,
+            'warnedAt' => [],
+            'restartAfter' => false
+        ];
+    }
+    /**
+     * Queues the automatic backups that are due. The first time a server is seen nothing is due, its first backup is at its next backup time.
+     * A backup time missed while PHP-CLI wasn't running is caught up once.
+     */
+    private static function manager_scheduleAutoBackups():void{
+        $servers = self::allServers();
+        if(!is_array($servers)){
+            return;
+        }
+        $state = self::autoBackupState();
+
+        foreach($servers as $id){
+            $id = (string) $id;
+            $info = self::serverInfo($id);
+            if(!is_array($info)){
+                continue;
+            }
+            $settings = self::autoBackupSettings($info);
+            if(!$settings['enabled']){
+                continue;
+            }
+
+            $slot = self::lastAutoBackupSlot((string) $settings['time']);
+            if($slot === null){
+                if(!isset(self::$invalidBackupTimeWarned[$id])){
+                    self::$invalidBackupTimeWarned[$id] = true;
+                    mklog(2, "Server " . $id . " has an invalid autoBackup time, it should be like \"04:00\"");
+                }
+                continue;
+            }
+
+            $lastSlot = $state[$id]['lastSlot'] ?? null;
+            if(!is_int($lastSlot)){
+                self::setAutoBackupState($id, "lastSlot", $slot);
+                continue;
+            }
+            if($lastSlot >= $slot){
+                continue;
+            }
+            self::setAutoBackupState($id, "lastSlot", $slot);
+
+            if(isset(self::$backupJobs[$id])){
+                continue; // already being backed up
+            }
+
+            $running = isset(self::$serverStats[$id]) && self::$serverStats[$id]['state'] !== "stopped";
+            if($settings['skipIfUnused'] && !$running && ($state[$id]['usedSinceBackup'] ?? true) === false){
+                self::manager_note($id, 1, "Skipping the automatic backup, the server hasn't been started since its last backup");
+                continue;
+            }
+
+            self::$backupJobs[$id] = self::newBackupJob(self::backupName("auto"), true, max(0, (int) round((float) $settings['warnPlayersMinutes'] * 60)));
+            self::manager_note($id, 1, "Automatic backup queued");
+        }
+    }
+    /**
+     * Moves the first queued backup job along: warn players, stop the server, back it up, start it again. Only one runs at a time.
+     */
+    private static function manager_runBackupJobs():void{
+        $id = array_key_first(self::$backupJobs);
+        if($id === null){
+            return;
+        }
+        $id = (string) $id;
+
+        self::manager_run($id, "thisIsNotAnAction"); // update the server's state
+        if(!isset(self::$serverStats[$id])){
+            self::manager_finishBackupJob($id, false, "The server could not be found");
+            return;
+        }
+        $job = &self::$backupJobs[$id];
+        $state = self::$serverStats[$id]['state'];
+
+        if($job['phase'] === "waiting" || $job['phase'] === "warning"){
+            if($state === "stopped"){
+                self::manager_startBackupJobBackup($id);
+                return;
+            }
+            if($state === "stopping"){
+                // Being stopped by someone else, so it isn't started again afterwards.
+                $job['phase'] = "stopping";
+                $job['phaseSince'] = time();
+                return;
+            }
+            if($state !== "online"){
+                return; // starting, or another backup is running
+            }
+
+            if($job['phase'] === "waiting"){
+                $job['phase'] = "warning";
+                $job['phaseSince'] = time();
+                $job['stopAt'] = time() + $job['warnSeconds'];
+            }
+
+            $left = $job['stopAt'] - time();
+            if($left > 0){
+                // A warning when it starts, then at 5 minutes, 1 minute and 10 seconds.
+                foreach([PHP_INT_MAX, 300, 60, 10] as $at){
+                    if($left <= $at && !in_array($at, $job['warnedAt'], true) && ($at === PHP_INT_MAX || $at < $job['warnSeconds'])){
+                        $job['warnedAt'][] = $at;
+                        self::manager_sendCommandToServer($id, "say The server is restarting for a backup in " . self::durationText($at === PHP_INT_MAX ? $left : $at));
+                    }
+                }
+                return;
+            }
+
+            $stop = self::manager_run($id, "stop");
+            if(empty($stop['success'])){
+                self::manager_finishBackupJob($id, false, "Failed to stop the server: " . ($stop['error'] ?? "unknown error"));
+                return;
+            }
+            $job['restartAfter'] = true;
+            $job['phase'] = "stopping";
+            $job['phaseSince'] = time();
+            return;
+        }
+
+        if($job['phase'] === "stopping"){
+            if($state === "stopped"){
+                self::manager_startBackupJobBackup($id);
+            }
+            elseif(time() - $job['phaseSince'] > 600){
+                $job['restartAfter'] = false;
+                self::manager_finishBackupJob($id, false, "The server didn't stop within 10 minutes");
+            }
+            return;
+        }
+
+        if($job['phase'] === "backup" && $state === "stopped"){
+            $exit = self::$localServerStats[$id]['lastBackupExit'] ?? null;
+            self::manager_finishBackupJob($id, $exit === 0, $exit === 0 ? "" : "The backup process failed (" . var_export($exit, true) . ")");
+        }
+    }
+    private static function manager_startBackupJobBackup(string $id):void{
+        $result = self::manager_run($id, "backup", self::$backupJobs[$id]['name']);
+        if(empty($result['success'])){
+            self::manager_finishBackupJob($id, false, "Failed to start the backup: " . ($result['error'] ?? "unknown error"));
+            return;
+        }
+        self::$backupJobs[$id]['phase'] = "backup";
+        self::$backupJobs[$id]['phaseSince'] = time();
+    }
+    private static function manager_finishBackupJob(string $id, bool $success, string $error):void{
+        $job = self::$backupJobs[$id];
+        unset(self::$backupJobs[$id]);
+
+        self::$backupResults[$id] = [
+            'name' => $job['name'],
+            'success' => $success,
+            'error' => $error,
+            'time' => time()
+        ];
+
+        if($success){
+            self::manager_note($id, 1, "Backup " . $job['name'] . " finished");
+            if($job['auto']){
+                $info = self::serverInfo($id);
+                self::pruneAutoBackups($id, self::autoBackupSettings(is_array($info) ? $info : []));
+            }
+        }
+        else{
+            self::manager_note($id, 3, "Backup " . $job['name'] . " failed: " . $error);
+        }
+
+        if($job['restartAfter']){
+            $start = self::manager_run($id, "start");
+            if(empty($start['success'])){
+                self::manager_note($id, 3, "Failed to start the server again after the backup: " . ($start['error'] ?? "unknown error"));
+            }
+        }
+    }
+    /**
+     * Records a finished backup process, from a backup job or the backup action.
+     */
+    private static function manager_backupProcessFinished(string $id, bool $success):void{
+        $name = self::$localServerStats[$id]['backupName'] ?? null;
+        $file = self::$localServerStats[$id]['backupFile'] ?? null;
+
+        if(!$success){
+            // A half made archive isn't a backup.
+            if(is_string($file)){
+                @unlink($file);
+            }
+            return;
+        }
+
+        self::setAutoBackupState($id, "usedSinceBackup", false);
+
+        $backupsPath = self::settingPath("backupsPath");
+        if(is_string($backupsPath) && is_string($name)){
+            $latestFile = self::joinPath($backupsPath, "latestBackups.json");
+            $latestBackups = json::readFile($latestFile, true, []);
+            if(is_array($latestBackups)){
+                $latestBackups[$id] = $name;
+                if(!json::writeFile($latestFile, $latestBackups, true)){
+                    mklog(2, "Failed to write latest backups list");
+                }
+            }
+        }
+    }
+    /**
+     * Shows a manager message in a server's console.
+     */
+    private static function manager_note(string $id, int $type, string $text):void{
+        $message = self::manager_message($type, $text, $id);
+        if(isset(self::$serverStats[$id])){
+            self::$serverStats[$id]['newoutput'] .= $message;
+        }
+    }
+    private static function durationText(int $seconds):string{
+        if($seconds >= 60 && $seconds % 60 === 0){
+            $minutes = intdiv($seconds, 60);
+            return $minutes . " minute" . ($minutes === 1 ? "" : "s");
+        }
+        return $seconds . " second" . ($seconds === 1 ? "" : "s");
+    }
+
     //Server management
     /**
      * Tells the server manager to create a backup of the specified server. This function waits until the backup is complete to return if it is able to start the backup.
@@ -2692,67 +3172,54 @@ class mcservers{
             return false;
         }
 
+        if($backupName === ""){
+            $backupName = self::backupName("manual");
+        }
+        if(!self::validBackupName($backupName)){
+            mklog(2, "Invalid backup name " . $backupName . ", backup not created");
+            return false;
+        }
+
         $backupsPath = self::settingPath("backupsPath");
         if(!is_string($backupsPath)){
             mklog(2, "Failed to read backupsPath setting, backup not created");
             return false;
         }
 
-        $backupNameFile = self::joinPath($backupsPath, $id, $backupName);
-
-        if((is_file($backupNameFile . ".json") || is_file($backupNameFile . ".rar")) && !$overwrite){
+        if(is_file(self::joinPath($backupsPath, $id, $backupName) . ".rar") && !$overwrite){
             mklog(2,'The backup ' . $backupName . ' for server ' . $id . ' already exists, backup not created');
             return false;
         }
 
-        $originalState = self::serverStatus($id);
-        if($originalState === "unknown"){
-            mklog(2, 'Failed to get server ' . $id . ' state, backup not created');
-            return false;
-        }
-
-        if($originalState === "backup"){
-            mklog(2, 'The server ' . $id . ' is already in the backup state, backup not created');
-            return false;
-        }
-
-        $serverWasRunning = false;
-        if($originalState !== "stopped"){
-            $serverWasRunning = true;
-            mklog(1, "Stopping server " . $id . " for backup " . $backupName);
-
-            if(!self::stop($id)){
-                mklog(2, 'Failed to stop server ' . $id . ' for backup ' . $backupName . ', backup not created');
-                return false;
-            }
-
-            $tries = 0;
-            while(self::serverStatus($id) !== "stopped"){
-                sleep(2);
-                $tries ++;
-
-                if($tries > 10){
-                    mklog(2, 'Failed to wait for server ' . $id . ' to stop for backup ' . $backupName . ', backup not created');
-                    return false;
-                }
-            }
-        }
-
-        if(!self::manageSuccess($id, "backup", $backupName)){
+        // The manager stops a running server (with a short warning to players), backs it up and starts it again.
+        $queued = self::manage($id, "queueBackup", ['name' => $backupName, 'warnSeconds' => 10]);
+        if(!is_array($queued) || empty($queued['success'])){
             mklog(2, 'Failed to start backup ' . $backupName . ' for server ' . $id);
             return false;
         }
+        mklog(1, "Backing up server " . $id . " as " . $backupName . ", if it is running it is stopped for the backup and started again afterwards");
 
-        while(self::serverStatus($id) === "backup"){
+        while(true){
             sleep(2);
-        }
-
-        if($serverWasRunning){
-            if(!self::start($id)){
-                mklog(2, "Failed to resume server " . $id . " after backup");
+            $status = self::manage($id, "backupStatus");
+            if(!is_array($status) || empty($status['success'])){
+                mklog(2, "Lost contact with the manager while waiting for backup " . $backupName . " of server " . $id);
+                return false;
+            }
+            if(!is_array($status['job']) || $status['job']['name'] !== $backupName){
+                break;
             }
         }
-        
+
+        $result = $status['lastResult'];
+        if(!is_array($result) || $result['name'] !== $backupName){
+            mklog(2, "Backup " . $backupName . " of server " . $id . " finished but its result is unknown");
+            return false;
+        }
+        if(!$result['success']){
+            mklog(2, "Backup " . $backupName . " of server " . $id . " failed: " . $result['error']);
+            return false;
+        }
         return true;
     }
     /**

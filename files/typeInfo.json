@@ -14,6 +14,18 @@
             "exactJavaVersion": 0,
             "stopCommand": "stop"
         },
+        "autoBackup": {
+            "enabled": true,
+            "time": "04:00",
+            "keep": {
+                "daily": 3,
+                "weekly": 1,
+                "monthly": 0
+            },
+            "maxSizeGB": 0,
+            "skipIfUnused": true,
+            "warnPlayersMinutes": 5
+        },
         "setup":{
             "jarPathFunction": "minecraft_releases_api::filePath('<version>', false, true)",
             "installerFunction": false,

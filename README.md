@@ -5,6 +5,17 @@ This is a package for PHP-CLI that is able to manage local minecraft servers on 
 Each server runs with the Java it needs, installed through the e_java package when the server is created or updated. Most types run on exactly the Java their Minecraft version is made for
 (the server's exactJavaVersion, e.g. Java 21 for 1.21.1 even when Java 25 is installed), types that only say a minimum (Velocity and Waterfall) use the oldest installed Java that is at least the server's minJavaVersion.
 Servers made by older versions of mcservers have their Java worked out once when PHP-CLI next starts. Backups need RAR, which the e_rar package can install (on Ubuntu that is RARLAB's rar from apt).
+
+# Backups
+Backups are RAR archives of the whole server folder, saved in the backups folder as [server id]/[backup name].rar, the server's mcserversInfo.json is inside the archive.
+A running server is stopped for a backup (so the backup is complete), and started again afterwards. Backups are done one at a time.
+
+Every server is backed up automatically each day at 04:00 by default, set by autoBackup in its mcserversInfo.json (see Server Data). Players are warned 5 minutes before the server stops.
+A server that hasn't been started since its last backup is skipped. Automatic backups are named auto-[date]_[time], e.g. auto-2026-12-11_04-00-00, and only these are ever deleted:
+after each automatic backup, the newest one of each of the last 3 days is kept, plus the newest of the week before those, so there are 4, the oldest being 3 to 9 days old.
+A backup time missed while the server manager wasn't running is caught up once when it next runs. The manager keeps track of this in autoBackups.json in the backups folder.
+
+Backups made by hand are named manual-[date]_[time] unless a name is given, players get a 10 second warning before a running server stops.
 <br>
 
 For function documentation see https://www.tomgriffiths.net/php-cli/docs/packages/mcservers.html.
@@ -25,7 +36,7 @@ All commands start with "mcservers", some functionality is only available throug
 ## Command info
 - **server [selector] list (ping)**: This prints a table of server information to the console, the ping option can be specified to also include on/off information.
 - **server [selector] start/stop**: Starts or stops the selected servers.
-- **server [selector] backup ([backup name]) (yes)**: Creates a RAR backup of the selected servers, by default the backup name is the Unix time stamp, otherwise the name can be specified with [backup name] but is optional, the "yes" option can also be specified to force overwrite a named backup.
+- **server [selector] backup ([backup name]) (yes)**: Creates a RAR backup of the selected servers, by default the backup name is manual-[date]_[time], otherwise the name can be specified with [backup name] but is optional, the "yes" option can also be specified to force overwrite a named backup. A running server gets a 10 second warning, is stopped for the backup and started again afterwards.
 - **server [selector] sendcommand [command]**: Sends a specified command to the selected servers, the command does not need to be in quotes as it is anything following sendcommand.
 
 - **create (options)**: Creates a server with the specified options, options are: chan= (update channel), type= (server type), ver= (minecraft version), sver= (special version e.g. a build number).
@@ -124,6 +135,13 @@ Server data is the information stored in the mcserversInfo.json file that is in 
     - **hasEula**: A boolean specifying weather the server has a standard eula.txt file.
     - **hasRcon**: A boolean specifying weather the server has Rcon.
     - **defaultPort**: A integer specifying the default port the server has before it is customised.
+- **autoBackup**: An array of automatic backup settings, see Backups above.
+    - **enabled**: A boolean specifying whether the server is backed up automatically.
+    - **time**: A string with the time of day to back up, 24 hour "HH:MM" in the computer's time zone.
+    - **keep**: How many automatic backups to keep. **daily**: the newest backup of each of this many days, **weekly**: then the newest of each of this many weeks (Monday to Sunday) before those, **monthly**: then the newest of each of this many months before those. Each only counts backups the ones before didn't keep, e.g. 7, 4 and 6 keep 17 backups going back about 6 months.
+    - **maxSizeGB**: The most space the server's automatic backups may use together, the oldest are deleted to stay under it (the newest is always kept), 0 for no limit.
+    - **skipIfUnused**: A boolean specifying whether to skip the backup when the server hasn't been started since its last backup.
+    - **warnPlayersMinutes**: How many minutes players are warned before a running server is stopped for the backup, can be a fraction e.g. 0.5.
 - **specialSettings**: An array containing information on special settings the server has.
 
 See the serverData example at the bottom of this readme.
@@ -260,7 +278,9 @@ The managers response will be an array with a success set, which is a boolean in
 - **start**: Starts a server.
 - **stop**: Stops a server.
 - **sendCommand**: Sends a minecraft server console command to a server, this requires the extra data in the command to be a string of the command that will be sent to the server.
-- **backup**: Makes a backup of the server, the extra data can optionally be a string specifying a specific backup name, otherwise the backup name will be a unix time stamp of the time it was made. The backup name will be put into the latestBackups.json file in the backups folder.
+- **backup**: Makes a backup of a stopped server, the extra data can optionally be a string specifying a specific backup name, otherwise the backup name will be manual-[date]_[time]. When the backup finishes successfully the backup name is put into the latestBackups.json file in the backups folder. The response includes the backup name.
+- **queueBackup**: Queues a backup that stops the server first if it is running and starts it again afterwards. The extra data can be an array with **name** (optional) and **warnSeconds** (how long players are warned, 10 by default).
+- **backupStatus**: Gets the server's queued or running backup as **job** (name, phase and whether it is automatic, or null) and how its last queued backup went as **lastResult** (name, success, error and time, or null).
 - **kill**: Kills the minecraft server process or the backup process, whichever is running, if both are somehow running, it will kill the minecraft server first and a second go will be needed to get the backup process.
 
 ## Server stats
@@ -326,6 +346,18 @@ Here is an example of the mcserversInfo.json file that holds the server data for
         "hasEula": true,
         "hasRcon": true,
         "defaultPort": 25565
+    },
+    "autoBackup": {
+        "enabled": true,
+        "time": "04:00",
+        "keep": {
+            "daily": 3,
+            "weekly": 1,
+            "monthly": 0
+        },
+        "maxSizeGB": 0,
+        "skipIfUnused": true,
+        "warnPlayersMinutes": 5
     },
     "specialSettings": []
 }
