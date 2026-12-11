@@ -29,7 +29,38 @@ class mcservers{
         // e_java asks to install Java at startup (it initialises first as a dependency),
         // and each server installs the version it needs when it is created or updated.
         if(!e_java::installed()){
-            mklog(2, 'Java is not installed, Minecraft servers cannot start until it is installed');
+            mklog(2, 'Java is not installed, Minecraft servers cannot start until it is');
+        }
+
+        self::checkJavaVersionsOfOldServers();
+    }
+    /**
+     * Works out which Java servers made before exactJavaVersion existed should run on, once for each server.
+     */
+    private static function checkJavaVersionsOfOldServers():void{
+        $servers = self::allServers();
+        if(!is_array($servers)){
+            return;
+        }
+
+        foreach($servers as $id){
+            $serverData = self::serverInfo($id);
+            if(!is_array($serverData) || !isset($serverData['run']) || !is_array($serverData['run']) || array_key_exists('exactJavaVersion', $serverData['run'])){
+                continue;
+            }
+            if(!isset($serverData['version']['type'], $serverData['version']['version'], $serverData['version']['specialVersion'])){
+                continue;
+            }
+
+            $serverData = self::setJavaVersions($serverData);
+            if(!self::setServerInfo($id, $serverData)){
+                mklog(2, "Failed to save the Java version for server " . $id);
+                continue;
+            }
+
+            $exact = $serverData['run']['exactJavaVersion'];
+            $min = $serverData['run']['minJavaVersion'];
+            mklog(1, "Server " . $id . " will run on " . ($exact > 0 ? "Java " . $exact : (is_int($min) && $min > 0 ? "Java " . $min . " or newer" : "the java on PATH, as its Java version is unknown")));
         }
     }
     /**
@@ -585,7 +616,7 @@ class mcservers{
             return false;
         }
 
-        $serverData = self::setMinJavaVersion($serverData);
+        $serverData = self::setJavaVersions($serverData);
 
         if(!$customArgsWereSpecified){
             $serverData['run']['customArgs'] .= self::defaultArgs($serverData['version']['type'], $serverData['version']['version'], $serverData['version']['specialVersion']);
@@ -707,10 +738,14 @@ class mcservers{
         }
 
         if(!$keepArgs){
-            $serverData['run']['customArgs'] .= self::defaultArgs($serverData['version']['type'], $serverData['version']['version'], $serverData['version']['specialVersion']);
+            // Added once, updating again doesn't repeat them.
+            $defaultArgs = trim(self::defaultArgs($serverData['version']['type'], $serverData['version']['version'], $serverData['version']['specialVersion']));
+            if($defaultArgs !== "" && !str_contains($serverData['run']['customArgs'], $defaultArgs)){
+                $serverData['run']['customArgs'] = trim($serverData['run']['customArgs'] . " " . $defaultArgs);
+            }
         }
 
-        $serverData = self::setMinJavaVersion($serverData);
+        $serverData = self::setJavaVersions($serverData);
 
         return self::setServerInfo($id, $serverData);
     }
@@ -738,26 +773,90 @@ class mcservers{
 
         return true;
     }
-    private static function setMinJavaVersion(array $serverData):array{
-        $minJavaVersion = self::minJavaVersion($serverData['version']['type'], $serverData['version']['version'], $serverData['version']['specialVersion']);
-        if(!is_int($minJavaVersion)){
-            mklog(2, "Failed to read the required java version for server type " . $serverData['version']['type']);
-            $serverData['run']['minJavaVersion'] = false;
+    /**
+     * Works out which Java a server runs on from its type and version, and installs it if it isn't installed.
+     * If the version can't be looked up, for example while offline, what the server already had is kept.
+     */
+    private static function setJavaVersions(array $serverData):array{
+        $run = &$serverData['run'];
+        $type = $serverData['version']['type'];
+        $version = (string) $serverData['version']['version'];
+        $specialVersion = $serverData['version']['specialVersion'];
+
+        $exact = self::exactJavaVersion($type, $version, $specialVersion);
+        if(is_int($exact)){
+            $run['exactJavaVersion'] = $exact;
         }
         else{
-            $serverData['run']['minJavaVersion'] = $minJavaVersion;
+            mklog(2, "Failed to find which Java " . $type . " " . $version . " runs on, keeping the server's current Java setting");
+            $run['exactJavaVersion'] = is_int($run['exactJavaVersion'] ?? null) ? $run['exactJavaVersion'] : 0;
         }
+
+        if($run['exactJavaVersion'] > 0){
+            $run['minJavaVersion'] = $run['exactJavaVersion'];
+        }
+        else{
+            $minJavaVersion = self::minJavaVersion($type, $version, $specialVersion);
+            if(is_int($minJavaVersion)){
+                $run['minJavaVersion'] = $minJavaVersion;
+            }
+            elseif(!is_int($run['minJavaVersion'] ?? null)){
+                $run['minJavaVersion'] = false;
+            }
+        }
+        unset($run);
+
         // Install the Java the server needs now, rather than finding out when it is started.
         if(self::javaExecutable($serverData, true) === null){
-            mklog(2, "The Java needed by " . $serverData['version']['type'] . " " . $serverData['version']['version'] . " is not installed" . (is_int($minJavaVersion) && $minJavaVersion > 0 ? ", it needs Java " . $minJavaVersion : ""));
+            mklog(2, "The Java needed by " . $type . " " . $version . " is not installed" . self::javaNeededText($serverData));
         }
 
         return $serverData;
     }
     /**
+     * Whether Java can be installed without anyone being asked anything: always on Windows, where e_java installs it for the current user
+     * without admin, and on Linux only when running as root or when sudo doesn't need a password.
+     */
+    private static function canInstallJavaUnattended():bool{
+        if(PHP_OS_FAMILY === 'Windows' || is_admin::check()){
+            return true;
+        }
+        if(cmd::which('sudo') === null){
+            return false;
+        }
+        // -n fails straight away instead of asking for a password.
+        exec('sudo -n true 2>/dev/null', $output, $code);
+        return $code === 0;
+    }
+    /**
+     * The Java version that would be installed for a server, for telling people what to install themselves.
+     */
+    private static function javaToInstall(array $serverInfo):int{
+        $exact = $serverInfo['run']['exactJavaVersion'] ?? 0;
+        if(is_int($exact) && $exact > 0){
+            return $exact;
+        }
+        $min = $serverInfo['run']['minJavaVersion'] ?? 0;
+        return (is_int($min) && $min > 0) ? self::ltsJavaVersion($min) : e_java::LATEST_LTS;
+    }
+    /**
+     * Describes the Java a server needs, e.g. ", it needs Java 21", or "" when that is unknown.
+     */
+    private static function javaNeededText(array $serverInfo):string{
+        $exact = $serverInfo['run']['exactJavaVersion'] ?? 0;
+        $min = $serverInfo['run']['minJavaVersion'] ?? 0;
+        if(is_int($exact) && $exact > 0){
+            return ", it needs Java " . $exact;
+        }
+        if(is_int($min) && $min > 0){
+            return ", it needs Java " . $min . " or newer";
+        }
+        return "";
+    }
+    /**
      * Finds the java executable a server runs with.
-     * Forge uses forge_installer's rules (old Forge versions only run on Java 8), other types use the oldest installed Java
-     * that is at least the server's minJavaVersion, or the java on PATH when the minimum is unknown.
+     * A server with an exactJavaVersion only runs on that version. Otherwise Forge uses forge_installer's rules (old Forge versions only run on Java 8),
+     * and other types use the oldest installed Java that is at least the server's minJavaVersion, or the java on PATH when the minimum is unknown.
      *
      * @param array $serverInfo The server information.
      * @param boolean $autoInstall Install a suitable Java when none is installed.
@@ -766,6 +865,18 @@ class mcservers{
     private static function javaExecutable(array $serverInfo, bool $autoInstall=false):?string{
         $type = $serverInfo['version']['type'] ?? '';
         $version = (string) ($serverInfo['version']['version'] ?? '');
+
+        $exact = $serverInfo['run']['exactJavaVersion'] ?? 0;
+        if(is_int($exact) && $exact > 0){
+            $java = e_java::path($exact);
+            if($java === null && $autoInstall){
+                mklog(1, ucfirst($type) . " $version runs on Java $exact, installing it");
+                if(e_java::install($exact)){
+                    $java = e_java::path($exact);
+                }
+            }
+            return $java;
+        }
 
         if($type === "forge"){
             return forge_installer::javaExecutable($version, $autoInstall);
@@ -783,13 +894,7 @@ class mcservers{
         $java = e_java::path($minimum, true);
         if($java === null && $autoInstall){
             // The first long term support version that is new enough, e.g. 21 when 18 is the minimum.
-            $install = $minimum;
-            foreach([8, 11, 17, 21, 25] as $lts){
-                if($lts >= $minimum){
-                    $install = $lts;
-                    break;
-                }
-            }
+            $install = self::ltsJavaVersion($minimum);
             mklog(1, ucfirst($type) . " $version needs Java $minimum or newer, installing Java $install");
             if(e_java::install($install)){
                 $java = e_java::path($minimum, true);
@@ -1012,6 +1117,64 @@ class mcservers{
         }
 
         return intval($requiredVersion);
+    }
+    /**
+     * Gets the Java version a server of a specific type, version and special version should run on, it runs on exactly that version.
+     * Uses the type's exactJavaVersion in typeInfo.json. Types with no Java rule there, such as servers added by hand,
+     * use the Java their Minecraft version is made for, see minecraftJavaVersion().
+     *
+     * @param string $type The type of minecraft server.
+     * @param string $version The minecraft version of the server.
+     * @param string|integer $specialVersion The special version of the server.
+     * @return integer|null The major Java version, 0 when the type only has a minimum (see minJavaVersion()) or it is unknown, or null on failure.
+     */
+    public static function exactJavaVersion(string $type, string $version, string|int $specialVersion):?int{
+        $getLatest = self::serverTypeGetLatestInfo($type);
+
+        if(is_array($getLatest) && isset($getLatest['exactJavaVersion']) && is_string($getLatest['exactJavaVersion'])){
+            $javaVersion = self::saferEval(self::tagServerInfo($getLatest['exactJavaVersion'], ['type'=>$type,'version'=>$version,'specialVersion'=>$specialVersion], ""));
+            if(!is_numeric($javaVersion)){
+                mklog(2, "Failed to run exactJavaVersion function for server type " . $type);
+                return null;
+            }
+            return intval($javaVersion);
+        }
+
+        if(is_array($getLatest) && isset($getLatest['minimumJavaVersion'])){
+            return 0;
+        }
+
+        return self::minecraftJavaVersion($version) ?? 0;
+    }
+    /**
+     * Gets the Java a Minecraft version's server is made for: the version Mojang runs it with, as a long term support version
+     * (Minecraft 1.17 was made for Java 16, which can no longer be installed, so it is 17).
+     *
+     * @param string $minecraftVersion The Minecraft version, e.g. 1.12.2, 1.21.1, 26.1 or a snapshot.
+     * @return integer|null The major Java version, or null if it isn't a Minecraft version.
+     */
+    public static function minecraftJavaVersion(string $minecraftVersion):?int{
+        // forge_installer's rules cover every release without downloading anything.
+        $java = forge_installer::minimumJavaVersion($minecraftVersion);
+
+        if($java === null){
+            // Snapshots and pre-releases: Mojang's details for the version say which Java it uses.
+            $mojang = minecraft_releases_api::minimumJavaVersion($minecraftVersion, true);
+            $java = is_int($mojang) ? $mojang : null;
+        }
+
+        return $java === null ? null : self::ltsJavaVersion($java);
+    }
+    /**
+     * The first long term support Java version that is at least a version, e.g. 17 for 16, or the version itself if it is newer than all of them.
+     */
+    private static function ltsJavaVersion(int $major):int{
+        foreach([8, 11, 17, 21, 25] as $lts){
+            if($lts >= $major){
+                return $lts;
+            }
+        }
+        return $major;
     }
     /**
      * Gets the default extra JVM arguments for a specific server type, version and special version.
@@ -2071,13 +2234,25 @@ class mcservers{
                 ];
             }
 
-            if(!isset($serverInfo['run']['minJavaVersion']) || !is_int($serverInfo['run']['minJavaVersion'])){
+            if(!(is_int($serverInfo['run']['exactJavaVersion'] ?? null) && $serverInfo['run']['exactJavaVersion'] > 0) && !is_int($serverInfo['run']['minJavaVersion'] ?? null)){
                 self::manager_message(2, "It is unknown what java version this server requires", $id);
+            }
+
+            // A missing Java is installed now when nobody needs to be asked for anything, as the manager runs in the background.
+            if(!$serverInfo['run']['customArgsOverwriteRun'] && self::javaExecutable($serverInfo, false) === null){
+                if(self::canInstallJavaUnattended()){
+                    $serverStats['newoutput'] .= self::manager_message(1, "Installing the Java this server needs" . self::javaNeededText($serverInfo) . ", other servers' consoles pause until it is done", $id);
+                    self::javaExecutable($serverInfo, true);
+                }
+                else{
+                    $serverStats['newoutput'] .= self::manager_message(2, "Not installing Java automatically as sudo needs a password here, install it in PHP-CLI with: timetest e_java::install(" . self::javaToInstall($serverInfo) . ")", $id);
+                }
             }
 
             $runString = self::manager_makeRunCommand($serverInfo, $serverDir);
             if($runString === null){
-                $error = "The server needs " . (is_int($serverInfo['run']['minJavaVersion'] ?? null) && $serverInfo['run']['minJavaVersion'] > 0 ? "Java " . $serverInfo['run']['minJavaVersion'] . " or newer" : "Java") . ", which is not installed";
+                $needs = self::javaNeededText($serverInfo);
+                $error = $needs === "" ? "The server needs Java, which is not installed" : "The Java this server needs is not installed" . $needs;
                 $serverStats['newoutput'] .= self::manager_message(3, $error, $id);
                 return [
                     'success' => false,

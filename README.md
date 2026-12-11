@@ -1,9 +1,10 @@
 # mcservers
-This is a package for PHP-CLI that is able to manage local minecraft servers on Windows and Linux (Ubuntu).
+This is a package for PHP-CLI that is able to manage local minecraft servers on Windows and Linux (tested on Ubuntu).
 <br>
 
-Each server runs with the Java it needs, installed through the e_java package when the server is created or updated: Forge uses forge_installer's rules (old Forge only runs on Java 8),
-other types use the oldest installed Java that is at least the server's minJavaVersion. Backups need RAR, which the e_rar package can install (on Ubuntu that is RARLAB's rar from apt).
+Each server runs with the Java it needs, installed through the e_java package when the server is created or updated. Most types run on exactly the Java their Minecraft version is made for
+(the server's exactJavaVersion, e.g. Java 21 for 1.21.1 even when Java 25 is installed), types that only say a minimum (Velocity and Waterfall) use the oldest installed Java that is at least the server's minJavaVersion.
+Servers made by older versions of mcservers have their Java worked out once when PHP-CLI next starts. Backups need RAR, which the e_rar package can install (on Ubuntu that is RARLAB's rar from apt).
 <br>
 
 For function documentation see https://www.tomgriffiths.net/php-cli/docs/packages/mcservers.html.
@@ -75,6 +76,7 @@ These can be used in most places that take a string.
     - specialVersion
     - listVersions
     - listSpecialVersions
+    - exactJavaVersion
     - minimumJavaVersion
     - customArgs
 
@@ -97,7 +99,8 @@ Server data is the information stored in the mcserversInfo.json file that is in 
     - **jarFile**: A string specifying the jar file to run to start the server, only change this if you know what you are doing.
     - **customArgsOverwriteRun**: A boolean specifying weather the customArgs overwrite the regular run command, if true the customArgs is run as a command rather than passed as jvm arguments.
     - **customArgs**: A string specifying custom jvm arguments or a custom command, see customArgsOverwriteRun.
-    - **minJavaVersion**: An integer specifying the minimum major java version a server requires to run, the server runs with the oldest installed Java that is at least this version, do not change this unless you have good reason to and know what you are doing.
+    - **minJavaVersion**: An integer specifying the minimum major java version a server requires to run, used when exactJavaVersion is 0, the server then runs with the oldest installed Java that is at least this version.
+    - **exactJavaVersion**: An integer specifying the major java version the server runs on, it only runs on exactly this version, 0 to use minJavaVersion instead. If it is not installed when the server starts, it is installed then when that needs no password (always on Windows, on Linux when running as root or sudo needs no password), otherwise the server does not start. It is set from the server type when the server is created or updated, so set it again after updating if you changed it.
     - **stopCommand**: A string specifying the command sent to the minecraft server to get it to stop.
 - **setup**: An array containing information on how to set up and update the server.
     - **jarPathFunction**: A string/boolean containing some code that returns where mcservers can find the correct jar file that should be put into the servers folder or false if there is no code to run.
@@ -220,13 +223,14 @@ Data things (their absence means there is no code that does that):
 - **listSpecialVersions**: A string containing some code that returns an array list of the available special versions the server type has for a specific minecraft version.
 - **channels**: An array that contains a list of channels the server type can get updates from, the channels are of type string, the first channel is the default and the order should be most stable to least stable, as the items above the selected channel are included, see the example for papermc below, if beta is selected, that will include beta and any channels above it, which will be beta and stable, so selecting beta simply enables beta releases being available as well as stable.
 - **customArgs**: A string containing some code that gets the recommended custom jvm arguments for the current server type and returns them as a string.
-- **minimumJavaVersion**: A string containing some code that gets the minimum required major java version that is required to run the server, it should return a integer or numeric string or float, version numbers with 2 dots do not work here.
+- **exactJavaVersion**: A string containing some code that gets the major java version the server should run on exactly, it should return an integer or numeric string. `mcservers::minecraftJavaVersion('<version>')` gives the Java a Minecraft version is made for, as a long term support version. Types with neither this nor minimumJavaVersion use that too.
+- **minimumJavaVersion**: A string containing some code that gets the minimum required major java version that is required to run the server, used for types without exactJavaVersion, it should return a integer or numeric string or float, version numbers with 2 dots do not work here.
 
 Example for servers from papermc:
 
 ```json
 "getLatest": {
-    "paper+velocity+waterfall": {
+    "velocity+waterfall": {
         "version": "papermc_downloads_api_v3::listVersions('<type>')[0]",
         "listVersions": "papermc_downloads_api_v3::listVersions('<type>')",
         "specialVersion": "max(papermc_downloads_api_v3::listBuilds('<type>','<version>','<channel>'))",
@@ -295,6 +299,7 @@ Here is an example of the mcserversInfo.json file that holds the server data for
         "customArgsOverwriteRun": false,
         "customArgs": "-XX:+AlwaysPreTouch -XX:+DisableExplicitGC -XX:+ParallelRefProcEnabled -XX:+PerfDisableSharedMem -XX:+UnlockExperimentalVMOptions -XX:+UseG1GC -XX:G1HeapRegionSize=8M -XX:G1HeapWastePercent=5 -XX:G1MaxNewSizePercent=40 -XX:G1MixedGCCountTarget=4 -XX:G1MixedGCLiveThresholdPercent=90 -XX:G1NewSizePercent=30 -XX:G1RSetUpdatingPauseTimePercent=5 -XX:G1ReservePercent=20 -XX:InitiatingHeapOccupancyPercent=15 -XX:MaxGCPauseMillis=200 -XX:MaxTenuringThreshold=1 -XX:SurvivorRatio=32",
         "minJavaVersion": 21,
+        "exactJavaVersion": 21,
         "stopCommand": "stop"
     },
     "setup": {

@@ -11,6 +11,7 @@
             "customArgsOverwriteRun": false,
             "customArgs": "",
             "minJavaVersion": 0,
+            "exactJavaVersion": 0,
             "stopCommand": "stop"
         },
         "setup":{
@@ -129,15 +130,30 @@
                 "release",
                 "snapshot"
             ],
-            "minimumJavaVersion": "minecraft_releases_api::minimumJavaVersion('<version>')"
+            "exactJavaVersion": "mcservers::minecraftJavaVersion('<version>')"
         },
         "forge": {
             "version": "array_key_first(forge_installer::listVersions())",
             "listVersions": "array_keys(forge_installer::listVersions())",
             "specialVersion": "forge_installer::listVersions()['<version>'][0]",
-            "listSpecialVersions": "forge_installer::listVersions()['<version>']"
+            "listSpecialVersions": "forge_installer::listVersions()['<version>']",
+            "exactJavaVersion": "mcservers::minecraftJavaVersion('<version>')"
         },
-        "paper+velocity+waterfall": {
+        "paper": {
+            "version": "papermc_downloads_api_v3::listVersions('<type>')[0]",
+            "listVersions": "papermc_downloads_api_v3::listVersions('<type>')",
+            "specialVersion": "max(papermc_downloads_api_v3::listBuilds('<type>','<version>','<channel>'))",
+            "specialVersionSuccessType": "integer",
+            "listSpecialVersions": "papermc_downloads_api_v3::listBuilds('<type>','<version>','<channel>')",
+            "channels": [
+                "stable",
+                "beta",
+                "alpha"
+            ],
+            "customArgs": "implode(' ', papermc_downloads_api_v3::customJavaInfo('<type>','<version>')['flags']['recommended'])",
+            "exactJavaVersion": "mcservers::minecraftJavaVersion('<version>')"
+        },
+        "velocity+waterfall": {
             "version": "papermc_downloads_api_v3::listVersions('<type>')[0]",
             "listVersions": "papermc_downloads_api_v3::listVersions('<type>')",
             "specialVersion": "max(papermc_downloads_api_v3::listBuilds('<type>','<version>','<channel>'))",
@@ -156,7 +172,8 @@
             "listVersions": "purpur_downloads_api_v2::listVersions('purpur');",
             "specialVersion": "purpur_downloads_api_v2::getLatestBuild('purpur', '<version>')",
             "specialVersionSuccessType": "integer",
-            "listSpecialVersions": "purpur_downloads_api_v2::listBuilds('purpur', '<version>')"
+            "listSpecialVersions": "purpur_downloads_api_v2::listBuilds('purpur', '<version>')",
+            "exactJavaVersion": "mcservers::minecraftJavaVersion('<version>')"
         }
     }
 }
