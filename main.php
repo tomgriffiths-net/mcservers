@@ -2353,58 +2353,75 @@ class mcservers{
 
         return $string;
     }
+    /**
+     * Gets the lines added to a server's log file since the last call, the first call only starts following it.
+     * The file is opened for each read rather than kept open, so it never stops Minecraft moving the old log away when the server starts again.
+     * A new log is recognised by its first line being different, or it being shorter than what was already read,
+     * so it is still noticed when the new log has already grown past the old one's length by the time it is next read.
+     */
     private static function manager_readNewLogLines(string $file):array{
-        // Use a static variable to persist position between calls
-        static $handles = [];
+        static $tracked = [];
 
-        clearstatcache(false, $file);
-
-        // Initialize tracking for this file if not already
-        if(!isset($handles[$file])){
-            if(!file_exists($file)){
-                return ["[Log file not found: $file]"];
-            }
-            $fp = fopen($file, "r");
-            if(!$fp){
-                return ["[Unable to open $file]"];
-            }
-            fseek($fp, 0, SEEK_END); // start at end
-            $handles[$file] = [
-                'fp' => $fp,
-                'pos' => ftell($fp),
-                'size' => filesize($file),
-            ];
-            return []; // nothing to return on first call
+        $fp = @fopen($file, "rb");
+        if(!$fp){
+            // While a server starts again, the old log has been moved away and the new one might not be there yet.
+            return isset($tracked[$file]) ? [] : ["[Unable to open $file]"];
         }
 
-        // Pull existing info
-        $fp = $handles[$file]['fp'];
-        $lastPos = $handles[$file]['pos'];
-        $lastSize = $handles[$file]['size'];
+        $head = self::logFileHead($fp);
+        $size = fstat($fp)['size'];
 
-        $currentSize = filesize($file);
-
-        // Detect file reset or rotation
-        if($currentSize < $lastSize){
+        if(!isset($tracked[$file])){
+            $tracked[$file] = ['pos' => $size, 'head' => $head];
             fclose($fp);
-            $fp = fopen($file, "r");
-            $lastPos = 0;
+            return []; // start at the end, nothing to return on the first call
         }
 
-        fseek($fp, $lastPos);
+        $pos = $tracked[$file]['pos'];
+        $knownHead = $tracked[$file]['head'];
+
+        // A different log file, or this one was emptied and started again.
+        if($size < $pos || ($knownHead !== '' && $head !== $knownHead)){
+            $pos = 0;
+        }
+
+        fseek($fp, $pos);
 
         $newLines = [];
         while(($line = fgets($fp)) !== false){
-            $newLines[] = rtrim($line, "\r\n");
+            // A line Minecraft is still writing is left for the next call, rather than being shown in two pieces.
+            if(!str_ends_with($line, "\n")){
+                break;
+            }
+            $pos = ftell($fp);
+
+            $line = rtrim($line, "\r\n");
+            if(!self::isOwnRconConnectionLine($line)){
+                $newLines[] = $line;
+            }
         }
+        fclose($fp);
 
-        $handles[$file] = [
-            'fp' => $fp,
-            'pos' => ftell($fp),
-            'size' => $currentSize,
-        ];
-
+        $tracked[$file] = ['pos' => $pos, 'head' => $head];
         return $newLines;
+    }
+    /**
+     * The first line of an open log file, which identifies it as every Minecraft log starts with the time it was started.
+     * Empty until the first line has been written in full.
+     */
+    private static function logFileHead($fp):string{
+        rewind($fp);
+        $start = (string) fread($fp, 1024);
+        $newline = strpos($start, "\n");
+        return $newline === false ? '' : substr($start, 0, $newline + 1);
+    }
+    /**
+     * Whether a log line is Minecraft logging an RCON connection from this computer, which mcservers makes about once a minute
+     * to check the server is still responding. RCON connections from anywhere else are still shown.
+     * Vanilla, Forge and Paper all log "Thread RCON Client /<address> started" and "... shutting down".
+     */
+    private static function isOwnRconConnectionLine(string $line):bool{
+        return preg_match('#Thread RCON Client /(127\.\d+\.\d+\.\d+|0:0:0:0:0:0:0:1|::1|localhost)\S* (started|shutting down)\s*$#', $line) === 1;
     }
     /**
      * Builds the command that starts a server.

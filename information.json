@@ -1,6 +1,6 @@
 {
     "id": "mcservers",
-    "version": "1.22.0",
+    "version": "1.23.0",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
@@ -53,7 +53,7 @@
             "min": "1.0.0"
         }
     ],
-    "minCliVersion": "2.7.0",
+    "minCliVersion": "2.7.2",
     "minPhpVersion": "8.2.0",
     "operatingSystems": [
         "windows",
