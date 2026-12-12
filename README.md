@@ -275,12 +275,20 @@ The managers response will be an array with a success set, which is a boolean in
 
 ## Commands
 - **getStats**: Gets the stats of the specified server, see Server stats below, the stats are sent in a "stats" array sent with the response.
+  The manager keeps each server's latest 1000 console lines. The extra data can be an array with **since**, the console line number to send from (0 for all that are kept), then the stats also have **console**: **lines** and **cursor**, the number to send as since next time. Every caller keeps its own cursor, so several pages can show the console at once. With **console** set to false no lines are sent. Without extra data, newoutput has the lines since the last call without extra data, as before.
+  The stats also have **backupJob**, the server's waiting or running backup (see backupStatus), or null.
 - **start**: Starts a server.
 - **stop**: Stops a server.
 - **sendCommand**: Sends a minecraft server console command to a server, this requires the extra data in the command to be a string of the command that will be sent to the server.
 - **backup**: Makes a backup of a stopped server, the extra data can optionally be a string specifying a specific backup name, otherwise the backup name will be manual-[date]_[time]. When the backup finishes successfully the backup name is put into the latestBackups.json file in the backups folder. The response includes the backup name.
-- **queueBackup**: Queues a backup that stops the server first if it is running and starts it again afterwards. The extra data can be an array with **name** (optional) and **warnSeconds** (how long players are warned, 10 by default).
-- **backupStatus**: Gets the server's queued or running backup as **job** (name, phase and whether it is automatic, or null) and how its last queued backup went as **lastResult** (name, success, error and time, or null).
+- **queueBackup**: Queues a backup that stops the server first if it is running and starts it again afterwards. The extra data can be an array with:
+  - **name** (optional, letters, numbers, - and _).
+  - **delaySeconds**: back up this long from now, whether or not the server is running. Or **warnSeconds**: how long a running server's players are warned first (10 by default), a stopped server is backed up straight away.
+  - **message**: said to players as the first warning instead of "The server is restarting for a backup in ...". Reminders follow at 30, 10, 5 and 1 minutes and 10 seconds.
+
+  Waiting for its time doesn't hold up other servers' backups, only the stopping and backing up is done one server at a time.
+- **cancelBackup**: Cancels the server's queued backup, if it hasn't started stopping the server yet. Players who were warned are told.
+- **backupStatus**: Gets the server's queued or running backup as **job** (name, auto, phase, message, startAt, secondsLeft and waitingForAnotherBackup, or null) and how its last queued backup went as **lastResult** (name, success, error and time, or null). The phase is waiting (until startAt), queued (time is up, waiting for another server's backup or for the server to finish starting), stopping or backup.
 - **kill**: Kills the minecraft server process or the backup process, whichever is running, if both are somehow running, it will kill the minecraft server first and a second go will be needed to get the backup process.
 
 ## Server stats

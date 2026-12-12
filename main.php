@@ -7,6 +7,7 @@ class mcservers{
     private static $serverStats = [];
     private static $serverPropertiesCache = [];
     private static $bypassCommunicatorRunRequrement = false;
+    private static $consoleBuffers = [];     // server id => the latest console lines: ['lines' => [...], 'first' => number of lines[0], 'legacyCursor' => int]
     private static $backupJobs = [];         // server id => backup job, done one at a time in the order they were asked for
     private static $backupResults = [];      // server id => how its last backup job went
     private static $lastAutoBackupCheck = 0;
@@ -1870,6 +1871,7 @@ class mcservers{
             }
 
             self::manager_run($id, "thisIsNotAnAction"); //get server to update info
+            self::manager_drainOutput($id);
         }
 
         if(time() - self::$lastAutoBackupCheck >= 30){
@@ -2192,8 +2194,8 @@ class mcservers{
             }
         }
 
-        //Update logs here so newoutput is in order
-        if($action === "getStats"){
+        //Update logs here so newoutput is in order, also done by the repeat so the console history is complete when nobody is watching
+        if($action === "getStats" || $action === "thisIsNotAnAction"){
             //Read log file for console
             $logFile = self::joinPath($serverDir, "logs", "latest.log");
             if(is_file($logFile)){
@@ -2304,9 +2306,28 @@ class mcservers{
             }
 
 
+            self::manager_drainOutput($id);
             $newServerStats = self::$serverStats[$id];
 
-            $serverStats['newoutput'] = "";
+            if(is_array($extra) && ($extra['console'] ?? true) === false){
+                // Only the stats are wanted, the console is left for the pages showing it.
+                $console = ['lines' => [], 'cursor' => self::manager_consoleSince($id, PHP_INT_MAX)['cursor']];
+                $newServerStats['console'] = $console;
+            }
+            elseif(is_array($extra) && isset($extra['since']) && is_numeric($extra['since'])){
+                // Each page keeps its own place in the console, so several can show it at once: the lines after
+                // console line "since", and the number to ask from next time. 0 gets the latest lines kept (up to 1000).
+                $console = self::manager_consoleSince($id, (int) $extra['since']);
+                $newServerStats['console'] = $console;
+            }
+            else{
+                // Callers that don't say get everything since the last caller that didn't say, as before.
+                self::$consoleBuffers[$id]['legacyCursor'] = self::$consoleBuffers[$id]['legacyCursor'] ?? 0;
+                $console = self::manager_consoleSince($id, self::$consoleBuffers[$id]['legacyCursor']);
+                self::$consoleBuffers[$id]['legacyCursor'] = $console['cursor'];
+            }
+            $newServerStats['newoutput'] = $console['lines'] === [] ? "" : implode("\n", $console['lines']) . "\n";
+            $newServerStats['backupJob'] = self::backupJobSummary($id);
 
             return [
                 'success' => true,
@@ -2515,12 +2536,14 @@ class mcservers{
         }
         elseif($action === "queueBackup"){
             // A backup that stops the server first if it is running (warning the players), and starts it again afterwards.
+            // delaySeconds: back up this long from now, whether or not the server is running.
+            // warnSeconds (when there's no delaySeconds): how long running servers' players are warned first, 10 by default.
+            // message: said to players as the first warning instead of the standard one.
             $name = (is_array($extra) && is_string($extra['name'] ?? null) && $extra['name'] !== "") ? $extra['name'] : self::backupName("manual");
-            $warnSeconds = (is_array($extra) && is_int($extra['warnSeconds'] ?? null)) ? max(0, $extra['warnSeconds']) : 10;
             if(!self::validBackupName($name)){
                 return [
                     'success' => false,
-                    'error' => "Invalid backup name"
+                    'error' => "Invalid backup name, use letters, numbers, - and _"
                 ];
             }
             if(isset(self::$backupJobs[$id])){
@@ -2530,17 +2553,57 @@ class mcservers{
                 ];
             }
 
-            self::$backupJobs[$id] = self::newBackupJob($name, false, $warnSeconds);
-            $serverStats['newoutput'] .= self::manager_message(1, "Backup " . $name . " queued", $id);
+            if(is_array($extra) && is_numeric($extra['delaySeconds'] ?? null)){
+                $delay = (int) $extra['delaySeconds'];
+            }
+            else{
+                $warnSeconds = (is_array($extra) && is_numeric($extra['warnSeconds'] ?? null)) ? (int) $extra['warnSeconds'] : 10;
+                $delay = $serverStats['state'] === "stopped" ? 0 : $warnSeconds;
+            }
+            $delay = min(max($delay, 0), 7 * 86400);
+
+            // One line of plain text, as it is sent to the server console after "say".
+            $message = (is_array($extra) && is_string($extra['message'] ?? null)) ? trim(preg_replace('/[\x00-\x1F\x7F]+/', ' ', $extra['message'])) : "";
+            $message = mb_substr($message, 0, 200);
+
+            self::$backupJobs[$id] = self::newBackupJob($name, false, $delay, $message);
+            $serverStats['newoutput'] .= self::manager_message(1, "Backup " . $name . ($delay > 0 ? " in " . self::durationText($delay) : "") . " queued", $id);
+            if($serverStats['state'] === "online" && $delay > 0){
+                self::manager_sendBackupWarnings($id, $delay);
+            }
             return [
                 'success' => true,
                 'name' => $name
             ];
         }
+        elseif($action === "cancelBackup"){
+            if(!isset(self::$backupJobs[$id])){
+                return [
+                    'success' => false,
+                    'error' => "This server has no backup waiting"
+                ];
+            }
+            $job = self::$backupJobs[$id];
+            if($job['phase'] === "stopping" || $job['phase'] === "backup"){
+                return [
+                    'success' => false,
+                    'error' => "The backup has already started"
+                ];
+            }
+
+            unset(self::$backupJobs[$id]);
+            $serverStats['newoutput'] .= self::manager_message(1, "Backup " . $job['name'] . " cancelled", $id);
+            if($serverStats['state'] === "online" && $job['firstWarningLeft'] !== null){
+                self::manager_sendCommandToServer($id, "say The backup has been cancelled, the server is not restarting");
+            }
+            return [
+                'success' => true
+            ];
+        }
         elseif($action === "backupStatus"){
             return [
                 'success' => true,
-                'job' => isset(self::$backupJobs[$id]) ? ['name' => self::$backupJobs[$id]['name'], 'phase' => self::$backupJobs[$id]['phase'], 'auto' => self::$backupJobs[$id]['auto']] : null,
+                'job' => self::backupJobSummary($id),
                 'lastResult' => self::$backupResults[$id] ?? null
             ];
         }
@@ -2991,18 +3054,6 @@ class mcservers{
             mklog(2, "Failed to save the automatic backup state");
         }
     }
-    private static function newBackupJob(string $name, bool $auto, int $warnSeconds):array{
-        return [
-            'name' => $name,
-            'auto' => $auto,
-            'warnSeconds' => $warnSeconds,
-            'phase' => "waiting",    // waiting, warning, stopping, backup
-            'phaseSince' => time(),
-            'stopAt' => 0,
-            'warnedAt' => [],
-            'restartAfter' => false
-        ];
-    }
     /**
      * Queues the automatic backups that are due. The first time a server is seen nothing is due, its first backup is at its next backup time.
      * A backup time missed while PHP-CLI wasn't running is caught up once.
@@ -3054,20 +3105,79 @@ class mcservers{
                 continue;
             }
 
-            self::$backupJobs[$id] = self::newBackupJob(self::backupName("auto"), true, max(0, (int) round((float) $settings['warnPlayersMinutes'] * 60)));
+            $delay = $running ? max(0, (int) round((float) $settings['warnPlayersMinutes'] * 60)) : 0;
+            self::$backupJobs[$id] = self::newBackupJob(self::backupName("auto"), true, $delay);
             self::manager_note($id, 1, "Automatic backup queued");
+            if($delay > 0 && self::$serverStats[$id]['state'] === "online"){
+                self::manager_sendBackupWarnings($id, $delay);
+            }
         }
     }
     /**
-     * Moves the first queued backup job along: warn players, stop the server, back it up, start it again. Only one runs at a time.
+     * A backup job. It waits until startAt (warning players if the server is running), then stops the server if needed,
+     * backs it up and starts it again. Only the stopping and backing up is done one server at a time.
+     *
+     * @param string $name The backup name.
+     * @param boolean $auto Whether it is an automatic backup, which old automatic backups are tidied up after.
+     * @param integer $delaySeconds How long until the server is stopped and backed up.
+     * @param string $message A message to players instead of the first standard warning, "" for the standard one.
+     */
+    private static function newBackupJob(string $name, bool $auto, int $delaySeconds, string $message=""):array{
+        return [
+            'name' => $name,
+            'auto' => $auto,
+            'message' => $message,
+            'startAt' => time() + max(0, $delaySeconds),
+            'phase' => "waiting",    // waiting (until startAt), queued (for another server's backup), stopping, backup
+            'phaseSince' => time(),
+            'firstWarningLeft' => null,
+            'warnedAt' => [],
+            'waitNoted' => false,
+            'restartAfter' => false
+        ];
+    }
+    /**
+     * The server id whose backup is stopping or backing up, or null. Only one server does that at a time.
+     */
+    private static function busyBackupJob():?string{
+        foreach(self::$backupJobs as $id => $job){
+            if($job['phase'] === "stopping" || $job['phase'] === "backup"){
+                return (string) $id;
+            }
+        }
+        return null;
+    }
+    /**
+     * A server's backup job for showing to people, or null if it has none.
+     */
+    private static function backupJobSummary(string $id):?array{
+        if(!isset(self::$backupJobs[$id])){
+            return null;
+        }
+        $job = self::$backupJobs[$id];
+        $busy = self::busyBackupJob();
+        return [
+            'name' => $job['name'],
+            'auto' => $job['auto'],
+            'phase' => $job['phase'],
+            'message' => $job['message'],
+            'startAt' => $job['startAt'],
+            'secondsLeft' => max(0, $job['startAt'] - time()),
+            'waitingForAnotherBackup' => $job['phase'] === "queued" && $busy !== null && $busy !== $id
+        ];
+    }
+    /**
+     * Moves every backup job along.
      */
     private static function manager_runBackupJobs():void{
-        $id = array_key_first(self::$backupJobs);
-        if($id === null){
-            return;
+        foreach(array_keys(self::$backupJobs) as $id){
+            $id = (string) $id;
+            if(isset(self::$backupJobs[$id])){
+                self::manager_runBackupJob($id);
+            }
         }
-        $id = (string) $id;
-
+    }
+    private static function manager_runBackupJob(string $id):void{
         self::manager_run($id, "thisIsNotAnAction"); // update the server's state
         if(!isset(self::$serverStats[$id])){
             self::manager_finishBackupJob($id, false, "The server could not be found");
@@ -3076,47 +3186,45 @@ class mcservers{
         $job = &self::$backupJobs[$id];
         $state = self::$serverStats[$id]['state'];
 
-        if($job['phase'] === "waiting" || $job['phase'] === "warning"){
-            if($state === "stopped"){
-                self::manager_startBackupJobBackup($id);
-                return;
-            }
-            if($state === "stopping"){
-                // Being stopped by someone else, so it isn't started again afterwards.
-                $job['phase'] = "stopping";
-                $job['phaseSince'] = time();
-                return;
-            }
-            if($state !== "online"){
-                return; // starting, or another backup is running
-            }
-
-            if($job['phase'] === "waiting"){
-                $job['phase'] = "warning";
-                $job['phaseSince'] = time();
-                $job['stopAt'] = time() + $job['warnSeconds'];
-            }
-
-            $left = $job['stopAt'] - time();
+        if($job['phase'] === "waiting"){
+            $left = $job['startAt'] - time();
             if($left > 0){
-                // A warning when it starts, then at 5 minutes, 1 minute and 10 seconds.
-                foreach([PHP_INT_MAX, 300, 60, 10] as $at){
-                    if($left <= $at && !in_array($at, $job['warnedAt'], true) && ($at === PHP_INT_MAX || $at < $job['warnSeconds'])){
-                        $job['warnedAt'][] = $at;
-                        self::manager_sendCommandToServer($id, "say The server is restarting for a backup in " . self::durationText($at === PHP_INT_MAX ? $left : $at));
+                if($state === "online"){
+                    self::manager_sendBackupWarnings($id, $left);
+                }
+                return;
+            }
+            $job['phase'] = "queued";
+            $job['phaseSince'] = time();
+        }
+
+        if($job['phase'] === "queued"){
+            $busy = self::busyBackupJob();
+            if($busy !== null && $busy !== $id){
+                if(!$job['waitNoted']){
+                    $job['waitNoted'] = true;
+                    self::manager_note($id, 1, "Waiting for the backup of server " . $busy . " to finish");
+                    if($state === "online" && $job['warnedAt'] !== []){
+                        self::manager_sendCommandToServer($id, "say The backup is waiting for another server's backup to finish");
                     }
                 }
                 return;
             }
 
-            $stop = self::manager_run($id, "stop");
-            if(empty($stop['success'])){
-                self::manager_finishBackupJob($id, false, "Failed to stop the server: " . ($stop['error'] ?? "unknown error"));
-                return;
+            if($state === "stopped"){
+                self::manager_startBackupJobBackup($id);
             }
-            $job['restartAfter'] = true;
-            $job['phase'] = "stopping";
-            $job['phaseSince'] = time();
+            elseif($state === "online"){
+                $stop = self::manager_run($id, "stop");
+                if(empty($stop['success'])){
+                    self::manager_finishBackupJob($id, false, "Failed to stop the server: " . ($stop['error'] ?? "unknown error"));
+                    return;
+                }
+                $job['restartAfter'] = true;
+                $job['phase'] = "stopping";
+                $job['phaseSince'] = time();
+            }
+            // Starting, being stopped by someone, or another kind of backup running: wait for it.
             return;
         }
 
@@ -3134,6 +3242,26 @@ class mcservers{
         if($job['phase'] === "backup" && $state === "stopped"){
             $exit = self::$localServerStats[$id]['lastBackupExit'] ?? null;
             self::manager_finishBackupJob($id, $exit === 0, $exit === 0 ? "" : "The backup process failed (" . var_export($exit, true) . ")");
+        }
+    }
+    /**
+     * Warns players before a backup: the job's message (or a standard one) the first time, then at 30, 10, 5 and 1 minutes and 10 seconds.
+     */
+    private static function manager_sendBackupWarnings(string $id, int $left):void{
+        $job = &self::$backupJobs[$id];
+
+        if($job['firstWarningLeft'] === null){
+            $job['firstWarningLeft'] = $left;
+            self::manager_sendCommandToServer($id, "say " . ($job['message'] !== "" ? $job['message'] : "The server is restarting for a backup in " . self::durationText(self::roundedSeconds($left))));
+            return;
+        }
+
+        foreach([1800, 600, 300, 60, 10] as $at){
+            if($left <= $at && $at < $job['firstWarningLeft'] && !in_array($at, $job['warnedAt'], true)){
+                $job['warnedAt'][] = $at;
+                self::manager_sendCommandToServer($id, "say The server is restarting for a backup in " . self::durationText($at));
+                break;
+            }
         }
     }
     private static function manager_startBackupJobBackup(string $id):void{
@@ -3204,6 +3332,45 @@ class mcservers{
         }
     }
     /**
+     * Moves a server's new console output into its console history, which keeps the latest 1000 lines.
+     */
+    private static function manager_drainOutput(string $id):void{
+        $output = self::$serverStats[$id]['newoutput'] ?? "";
+        if($output === ""){
+            return;
+        }
+        self::$serverStats[$id]['newoutput'] = "";
+
+        if(!isset(self::$consoleBuffers[$id]['lines'])){
+            self::$consoleBuffers[$id] = ['lines' => [], 'first' => 1, 'legacyCursor' => self::$consoleBuffers[$id]['legacyCursor'] ?? 0];
+        }
+        $buffer = &self::$consoleBuffers[$id];
+        foreach(explode("\n", rtrim($output, "\n")) as $line){
+            $buffer['lines'][] = $line;
+        }
+
+        $excess = count($buffer['lines']) - 1000;
+        if($excess > 0){
+            array_splice($buffer['lines'], 0, $excess);
+            $buffer['first'] += $excess;
+        }
+    }
+    /**
+     * The console lines after line number $since, and the number to ask from next time.
+     * Lines are numbered from 1 since the manager started, so a number past the end (the manager restarted) starts again.
+     */
+    private static function manager_consoleSince(string $id, int $since):array{
+        $lines = self::$consoleBuffers[$id]['lines'] ?? [];
+        $first = self::$consoleBuffers[$id]['first'] ?? 1;
+        $next = $first + count($lines);
+
+        $start = ($since > $next) ? $first : max($since, $first);
+        return [
+            'lines' => $start >= $next ? [] : array_slice($lines, $start - $first),
+            'cursor' => $next
+        ];
+    }
+    /**
      * Shows a manager message in a server's console.
      */
     private static function manager_note(string $id, int $type, string $text):void{
@@ -3211,6 +3378,18 @@ class mcservers{
         if(isset(self::$serverStats[$id])){
             self::$serverStats[$id]['newoutput'] .= $message;
         }
+    }
+    /**
+     * A time to tell people, rounded so it reads well: whole minutes from a minute and a half, otherwise to 5 seconds.
+     */
+    private static function roundedSeconds(int $seconds):int{
+        if($seconds >= 90){
+            return (int) round($seconds / 60) * 60;
+        }
+        if($seconds >= 55){
+            return 60;
+        }
+        return max(1, (int) round($seconds / 5) * 5);
     }
     private static function durationText(int $seconds):string{
         if($seconds >= 60 && $seconds % 60 === 0){
