@@ -2564,7 +2564,8 @@ class mcservers{
 
             // One line of plain text, as it is sent to the server console after "say".
             $message = (is_array($extra) && is_string($extra['message'] ?? null)) ? trim(preg_replace('/[\x00-\x1F\x7F]+/', ' ', $extra['message'])) : "";
-            $message = mb_substr($message, 0, 200);
+            // At most 200 characters, without needing the mbstring extension (not on by default on Windows) or cutting a character in half.
+            $message = preg_match('/^.{0,200}/su', $message, $match) === 1 ? $match[0] : substr($message, 0, 200);
 
             self::$backupJobs[$id] = self::newBackupJob($name, false, $delay, $message);
             $serverStats['newoutput'] .= self::manager_message(1, "Backup " . $name . ($delay > 0 ? " in " . self::durationText($delay) : "") . " queued", $id);

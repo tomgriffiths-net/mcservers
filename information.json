@@ -1,6 +1,6 @@
 {
     "id": "mcservers",
-    "version": "1.26.0",
+    "version": "1.26.1",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
@@ -60,5 +60,5 @@
         "ubuntu"
     ],
     "architectures": [],
-    "description": ""
+    "description": "Fixed backup name length limit error."
 }
