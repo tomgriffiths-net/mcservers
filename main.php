@@ -566,6 +566,46 @@ class mcservers{
         return self::writeIniFile(self::joinPath($serversDir, $id, "server.properties"), $data);
     }
     /**
+     * Puts back RCON settings a server's server.properties has lost, which mcservers needs to tell when a server is online.
+     * Minecraft fills in missing ones with an empty password (which turns RCON off) and port 25575 (which every server would share),
+     * so those are replaced with a new password and the server's own ports, like a new server gets.
+     *
+     * @param string $id The id of the server.
+     * @param array $serverInfo The server's information.
+     * @return array The properties that were set, empty if nothing needed setting.
+     */
+    private static function repairRconProperties(string $id, array $serverInfo):array{
+        if(($serverInfo['spec']['hasPropertiesFile'] ?? false) !== true || ($serverInfo['spec']['hasRcon'] ?? false) !== true){
+            return [];
+        }
+        $properties = self::parseServerPropertiesFile($id);
+        if(!is_array($properties) || ($properties['enable-rcon'] ?? "") !== "true"){
+            return [];
+        }
+
+        $edits = [];
+        if(trim((string) ($properties['rcon.password'] ?? "")) === ""){
+            $edits['rcon.password'] = self::randomStuff();
+        }
+        $rconPort = (string) ($properties['rcon.port'] ?? "");
+        if(!ctype_digit($rconPort) || $rconPort === "25575"){
+            $edits['rcon.port'] = '23' . $id;
+        }
+        $queryPort = (string) ($properties['query.port'] ?? "");
+        if(!ctype_digit($queryPort) || ($queryPort === "25565" && ($properties['server-port'] ?? "") !== "25565")){
+            $edits['query.port'] = '22' . $id;
+        }
+
+        if($edits === []){
+            return [];
+        }
+        if(!self::editServerPropertiesFile($id, $edits)){
+            mklog(2, "Failed to set the RCON settings in server.properties for server " . $id);
+            return [];
+        }
+        return array_keys($edits);
+    }
+    /**
      * Edits a servers server.properties file, usefull for changing single settings.
      *
      * @param string $id The id of the server.
@@ -2074,7 +2114,8 @@ class mcservers{
                 "backupName" => null,
                 "backupFile" => null,
                 "lastBackupExit" => null,
-                "prerun" => false
+                "prerun" => false,
+                "gamePortSince" => null
             ];
         }
         if(!isset(self::$serverStats[$id])){
@@ -2224,12 +2265,21 @@ class mcservers{
         }
 
         if($serverStats['lastPingResult'] && $serverStats['state'] === "starting"){
-            $rconrequired = false;
-            if(isset($serverPropertiesFile['enable-rcon']) && !is_int($localServerStats['prerun'])){
-                if($serverPropertiesFile['enable-rcon'] === "true"){
-                    $rconrequired = true;
+            // Minecraft only starts RCON once it has finished loading, so when RCON is on it is what says the server is online,
+            // the game port opens near the start of loading. Without a password Minecraft leaves RCON off, whatever enable-rcon says.
+            $rconrequired = !is_int($localServerStats['prerun'])
+                && ($serverPropertiesFile['enable-rcon'] ?? "") === "true"
+                && trim((string) ($serverPropertiesFile['rcon.password'] ?? "")) !== "";
+
+            if($rconrequired && !$serverStats['lastRconPingResult']){
+                // If RCON still isn't answering 2 minutes after the game port opened, use the game port like servers without RCON.
+                $localServerStats['gamePortSince'] = $localServerStats['gamePortSince'] ?? time();
+                if(time() - $localServerStats['gamePortSince'] >= 120){
+                    $serverStats['newoutput'] .= self::manager_message(2, "RCON hasn't answered for 2 minutes, so the game port answering is used to tell the server is online instead, check enable-rcon, rcon.port and rcon.password in server.properties", $id);
+                    $rconrequired = false;
                 }
             }
+
             if($rconrequired){
                 if($serverStats['lastRconPingResult']){
                     $serverStats['newoutput'] .= self::manager_message(1, "Minecraft server online (Rcon)", $id);
@@ -2285,6 +2335,19 @@ class mcservers{
                     $serverStats['newoutput'] .= self::manager_message(2, "Not installing Java automatically as sudo needs a password here, install it in PHP-CLI with: timetest e_java::install(" . self::javaToInstall($serverInfo) . ")", $id);
                 }
             }
+
+            if($extra !== "prerun"){
+                $repaired = self::repairRconProperties($id, $serverInfo);
+                if($repaired !== []){
+                    $serverStats['newoutput'] .= self::manager_message(2, "server.properties had lost its RCON settings, so mcservers couldn't tell when the server is online, set them again: " . implode(", ", $repaired), $id);
+                }
+            }
+            // Read server.properties again, it may have been changed while the server was stopped.
+            if(($serverInfo['spec']['hasPropertiesFile'] ?? false) === true){
+                $properties = self::parseServerPropertiesFile($id);
+                self::$serverPropertiesCache[$id] = ['properties' => is_array($properties) ? $properties : [], 'time' => time()];
+            }
+            $localServerStats['gamePortSince'] = null;
 
             $runString = self::manager_makeRunCommand($serverInfo, $serverDir);
             if($runString === null){
