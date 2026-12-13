@@ -3864,6 +3864,16 @@ class mcservers{
                     $checks[] = $check(($velocity['enabled'] ?? false) === true && ($velocity['online-mode'] ?? false) === true, "error", "Velocity support is on in paper-global.yml", "paperVelocity");
                     $checks[] = $check($secret !== null && (string) ($velocity['secret'] ?? "") === $secret, "error", "paper-global.yml has the proxy's forwarding secret", "paperVelocity");
                 }
+                // With BungeeCord forwarding on, Paper expects BungeeCord's data rather than Velocity's and turns players away
+                // ("If you wish to use IP forwarding, please enable it in your BungeeCord config as well!").
+                $spigotFile = is_string($dir) ? self::joinPath($dir, "spigot.yml") : "";
+                $spigot = is_file($spigotFile) ? yaml::parseFile($spigotFile) : null;
+                if(!is_array($spigot)){
+                    $checks[] = $check(false, "warning", "spigot.yml couldn't be read, start the server once to make it");
+                }
+                else{
+                    $checks[] = $check(($spigot['settings']['bungeecord'] ?? false) !== true, "error", "BungeeCord forwarding is off in spigot.yml, as Velocity's is used instead", "spigotBungeecord");
+                }
             }
             else{
                 $checks[] = $check(false, "warning", "mcservers can't check " . $type . " servers, make sure it can accept Velocity's modern forwarding");
@@ -3902,6 +3912,11 @@ class mcservers{
             $paper = is_file($paperFile) ? yaml::parseFile($paperFile) : null;
             if(is_array($paper)){
                 $settings['paper'] = $paper['proxies']['velocity'] ?? null;
+            }
+            $spigotFile = self::joinPath($dir, "spigot.yml");
+            $spigot = is_file($spigotFile) ? yaml::parseFile($spigotFile) : null;
+            if(is_array($spigot)){
+                $settings['bungeecord'] = $spigot['settings']['bungeecord'] ?? null;
             }
             $mods = array_map('basename', glob(self::joinPath($dir, "mods", "*.jar")) ?: []);
             sort($mods);
@@ -4018,6 +4033,25 @@ class mcservers{
                 $yaml = yaml::dump($paper);
                 if(!is_string($yaml) || !self::writeFileSafely($paperFile, $yaml)){
                     return $fail("Failed to save paper-global.yml");
+                }
+                return $done($serverId);
+
+            case "spigotBungeecord":
+                $spigotFile = self::joinPath($dir, "spigot.yml");
+                $text = @file_get_contents($spigotFile);
+                if(!is_string($text) || !is_array(yaml::parse($text))){
+                    return $fail("spigot.yml couldn't be read, start the server once to make it");
+                }
+                // Only the bungeecord line under settings is changed, so spigot.yml keeps its comments.
+                $newText = preg_replace('/^(settings:\s*(?:\r?\n(?:[ \t]+[^\r\n]*|[ \t]*#[^\r\n]*|[ \t]*))*?\r?\n[ \t]+bungeecord:[ \t]*)true\b/m', '${1}false', $text, 1, $count);
+                if(!is_string($newText) || $count !== 1){
+                    $spigot = yaml::parse($text);
+                    $spigot['settings']['bungeecord'] = false;
+                    $newText = yaml::dump($spigot);
+                }
+                $check = is_string($newText) ? yaml::parse($newText) : null;
+                if(!is_array($check) || ($check['settings']['bungeecord'] ?? null) !== false || !self::writeFileSafely($spigotFile, $newText)){
+                    return $fail("Failed to save spigot.yml");
                 }
                 return $done($serverId);
 
