@@ -32,6 +32,17 @@ A Velocity server can be the single address players connect to, sending each pla
 - proxyChecks also points out a route where every server has its whitelist on, as players on none of them are turned away rather than sent to an open server.
 - A running proxy picks up changed routes with `velocity reload`, which the manager's proxySaveRoutes action sends. The proxy's port is read from bind in velocity.toml, so it can be any free port, such as 25565.
 
+# Settings
+The website's Settings page shows a server's main settings, described in files/specialSettingsInfo.json (the entries with a label): name, memory, port, message in the server list, world name, difficulty, game mode, hardcore, view and simulation distance, spawn protection, max players, PvP, flight and command blocks.
+Each is kept in mcserversInfo.json (name, memory), in server.properties (its "property"), or in a special setting of the server type, such as velocity.toml's motd and show-max-players for Velocity (the port is the port part of bind). A server only shows the settings it has, so Velocity shows its name, memory, port, message and max players.
+- **commonSettings(id)** gives the settings with their current values, see the function for the details.
+- **setCommonSettings(id, changes)** checks and saves them (key => value), nothing is saved if one is wrong. A new port is checked against the other servers, and proxies that send players to the server are given its new port. Text is escaped for server.properties, so characters such as § and emoji keep working.
+- The manager's **setSettings** action does the same, and tells a running proxy to reload when only its message or player count changed. It returns whether a restart is needed.
+
+# Memory
+- **systemMemory()** gives the computer's total and available memory in MB (Windows with the ffi extension or PowerShell, Linux from /proc/meminfo).
+- **memoryOverview()** gives the total, available, the memory used by running servers (also per server) and by everything else, for the website's servers list. It must run in the communicator server, where the server manager is.
+
 # Whitelists
 Servers behind a proxy run with online-mode off, so their own `/whitelist add` uses a made-up offline UUID for a player who hasn't joined them yet, and that player is then turned away. mcservers adds players with their real UUID instead.
 - **lookupPlayer(nameOrUuid)** finds a player's account with Mojang's API, or in a server's usercache.json if Mojang can't be reached. Returns ['success', 'error', 'uuid', 'name', 'source'].
@@ -304,6 +315,7 @@ The managers response will be an array with a success set, which is a boolean in
 
   Waiting for its time doesn't hold up other servers' backups, only the stopping and backing up is done one server at a time.
 - **cancelBackup**: Cancels the server's queued backup or restart, if it hasn't started stopping the server yet. Players who were warned are told.
+- **setSettings**: Changes the server's main settings, see Settings. The extra data is key => value. The response has **changed**, **restartNeeded**, **reloaded** and **proxies**.
 - **whitelistSet**: Changes the server's whitelist. The extra data is an array with any of **add** (a list of ['uuid', 'name']), **remove** (a list of UUIDs) and **enabled** (bool). A running server is told with `whitelist on/off` and `whitelist reload` (`globalwhitelist reload` for a proxy). The response has **changed**, **reloaded** and the new **whitelist**.
 - **queueRestart**: Stops the server and starts it again, with the same warnings as backups. The extra data can be an array with **warnSeconds** (10 by default) and **message**. Proxies have no say command, so their players aren't warned.
 - **proxyRoutes**, **proxySaveRoutes**, **proxyChecks**, **proxyFix**: For a Velocity proxy, see Proxies above. proxySaveRoutes takes ['routes', 'default' (a list of servers), 'keep'] and reloads a running proxy, its response lists servers that need a restart for server-ip as **restartNeeded**. proxyChecks also says when a running server's settings changed since it started. proxyFix takes ['fix', 'server'] and its response has **restart**, the id of a running server that needs a restart for the fix, or null.

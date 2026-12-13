@@ -1,16 +1,156 @@
 {
+    "name": {
+        "label": "Server name",
+        "group": "general",
+        "type": "string",
+        "maxLength": 64,
+        "builtin": true,
+        "desc": "The name shown on the website."
+    },
+    "maxMem": {
+        "label": "Memory",
+        "unit": "MB",
+        "group": "general",
+        "type": "integer",
+        "min": 256,
+        "max": 1048576,
+        "builtin": true,
+        "restart": true,
+        "desc": "The most memory Java can use for the server (-Xmx)."
+    },
+    "port": {
+        "desc": "The port the server listens on. Servers behind a proxy are given their new port automatically.",
+        "type": "integer",
+        "default": 25565,
+        "min": 1,
+        "max": 65535,
+        "label": "Port",
+        "group": "general",
+        "property": "server-port",
+        "restart": true
+    },
+    "motd": {
+        "label": "Message in the server list",
+        "group": "general",
+        "type": "string",
+        "maxLength": 1000,
+        "property": "motd",
+        "restart": true,
+        "desc": "Shown under the server's name in players' server lists."
+    },
+    "worldName": {
+        "label": "World name",
+        "group": "world",
+        "type": "string",
+        "maxLength": 100,
+        "property": "level-name",
+        "restart": true,
+        "desc": "The world folder the server uses. A name with no folder yet makes a new world."
+    },
+    "difficulty": {
+        "label": "Difficulty",
+        "group": "world",
+        "type": "select",
+        "options": [
+            "peaceful",
+            "easy",
+            "normal",
+            "hard"
+        ],
+        "property": "difficulty",
+        "restart": true
+    },
+    "gamemode": {
+        "label": "Game mode for new players",
+        "group": "world",
+        "type": "select",
+        "options": [
+            "survival",
+            "creative",
+            "adventure",
+            "spectator"
+        ],
+        "property": "gamemode",
+        "restart": true
+    },
+    "hardcore": {
+        "label": "Hardcore",
+        "group": "world",
+        "type": "boolean",
+        "property": "hardcore",
+        "restart": true,
+        "desc": "Players who die become spectators, and the difficulty is always hard."
+    },
+    "viewDistance": {
+        "label": "View distance",
+        "unit": "chunks",
+        "group": "world",
+        "type": "integer",
+        "min": 2,
+        "max": 32,
+        "property": "view-distance",
+        "restart": true,
+        "desc": "How far players can see."
+    },
+    "simulationDistance": {
+        "label": "Simulation distance",
+        "unit": "chunks",
+        "group": "world",
+        "type": "integer",
+        "min": 2,
+        "max": 32,
+        "property": "simulation-distance",
+        "restart": true,
+        "desc": "How far from players mobs move and crops grow."
+    },
+    "spawnProtection": {
+        "label": "Spawn protection",
+        "unit": "blocks",
+        "group": "world",
+        "type": "integer",
+        "min": 0,
+        "max": 10000,
+        "property": "spawn-protection",
+        "restart": true,
+        "desc": "How far around spawn only operators can build, 0 for none."
+    },
+    "maxPlayers": {
+        "label": "Max players",
+        "group": "players",
+        "type": "integer",
+        "min": 0,
+        "max": 100000,
+        "property": "max-players",
+        "restart": true
+    },
+    "pvp": {
+        "label": "PvP",
+        "group": "players",
+        "type": "boolean",
+        "property": "pvp",
+        "restart": true,
+        "desc": "Whether players can hurt each other."
+    },
+    "allowFlight": {
+        "label": "Allow flight",
+        "group": "players",
+        "type": "boolean",
+        "property": "allow-flight",
+        "restart": true,
+        "desc": "Stops players being kicked for flying, which mods that add flight need."
+    },
+    "enableCommandBlock": {
+        "label": "Command blocks",
+        "group": "players",
+        "type": "boolean",
+        "property": "enable-command-block",
+        "restart": true
+    },
     "bind": {
         "desc": "A host and port combination",
         "type": "string",
         "default": "0.0.0.0:25565",
         "pattern": "(?:[0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5}"
-    },
-    "port": {
-        "desc": "The port the server runs on",
-        "type": "integer",
-        "default": 25565,
-        "min": 0,
-        "max": 65535
     },
     "host": {
         "desc": "The ip address the server runs on",

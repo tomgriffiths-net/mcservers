@@ -26,7 +26,7 @@
             "skipIfUnused": true,
             "warnPlayersMinutes": 5
         },
-        "setup":{
+        "setup": {
             "jarPathFunction": "minecraft_releases_api::filePath('<version>', false, true)",
             "installerFunction": false,
             "startServerToMakeConfigFiles": false
@@ -40,7 +40,7 @@
             "pluginsFolder": "plugins",
             "datapacks": true,
             "datapacksLimit": 0,
-            "datapacksFolder": "%worldname%\/datapacks",
+            "datapacksFolder": "%worldname%/datapacks",
             "resourcepacks": true,
             "resourcepacksLimit": 1,
             "resourcepacksFolder": "url"
@@ -61,7 +61,7 @@
                 "jarFile": false,
                 "customArgs": "<file:libraries/net/minecraftforge/forge/<version>-<specialversion>/<ifwindows:win:unix>_args.txt>"
             },
-            "setup":{
+            "setup": {
                 "installerFunction": "forge_installer::installForge('<version>', '<specialversion>', '<serverdiresc>');",
                 "jarPathFunction": false
             },
@@ -76,12 +76,12 @@
             }
         },
         "paper+velocity+waterfall": {
-            "setup":{
+            "setup": {
                 "jarPathFunction": "papermc_downloads_api_v3::jarPath('<type>', '<version>', <specialversion>);"
             }
         },
         "purpur": {
-            "setup":{
+            "setup": {
                 "jarPathFunction": "purpur_downloads_api_v2::filePath('purpur', '<version>', <specialversion>, true);"
             }
         },
@@ -95,7 +95,7 @@
                 "maxMem": 512,
                 "hideGui": false
             },
-            "setup":{
+            "setup": {
                 "startServerToMakeConfigFiles": true
             },
             "abilities": {
@@ -115,6 +115,16 @@
                     "file": "velocity.toml",
                     "format": "toml",
                     "setting": "bind"
+                },
+                "motd": {
+                    "file": "velocity.toml",
+                    "format": "toml",
+                    "setting": "motd"
+                },
+                "maxPlayers": {
+                    "file": "velocity.toml",
+                    "format": "toml",
+                    "setting": "show-max-players"
                 }
             }
         },
@@ -127,6 +137,16 @@
                     "file": "config.yml",
                     "format": "yaml",
                     "setting": "listeners/0/host"
+                },
+                "motd": {
+                    "file": "config.yml",
+                    "format": "yaml",
+                    "setting": "listeners/0/motd"
+                },
+                "maxPlayers": {
+                    "file": "config.yml",
+                    "format": "yaml",
+                    "setting": "listeners/0/max_players"
                 }
             },
             "run": {

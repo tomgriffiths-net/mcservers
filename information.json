@@ -1,6 +1,6 @@
 {
     "id": "mcservers",
-    "version": "1.29.2",
+    "version": "1.30.0",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
@@ -60,5 +60,5 @@
         "ubuntu"
     ],
     "architectures": [],
-    "description": "Added proxy and whitelist management"
+    "description": "Added extra settings"
 }

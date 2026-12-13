@@ -2082,6 +2082,15 @@ class mcservers{
             "whitelists" => [
                 "function" => "mcservers::whitelists"
             ],
+            "commonSettings" => [
+                "function" => "mcservers::commonSettings",
+                "args" => [
+                    "--0",
+                ]
+            ],
+            "memoryOverview" => [
+                "function" => "mcservers::memoryOverview"
+            ],
             "backupOverview" => [
                 "function" => "mcservers::backupOverview",
                 "args" => [
@@ -2711,6 +2720,40 @@ class mcservers{
                 'success' => true
             ];
         }
+        elseif($action === "setSettings"){
+            if(!is_array($extra)){
+                return [
+                    'success' => false,
+                    'error' => "No settings were given"
+                ];
+            }
+            $result = self::setCommonSettings($id, $extra);
+            if(!$result['success']){
+                return $result;
+            }
+            $running = in_array($serverStats['state'], ["online", "starting"], true);
+            $result['reloaded'] = false;
+
+            // A running proxy reads its new message and player count with "velocity reload", a new port still needs a restart.
+            if($running && $result['changed'] !== [] && self::isProxy($id)){
+                $needsRestart = array_diff($result['changed'], ["name", "motd", "maxPlayers"]) !== [];
+                if(!$needsRestart && self::manager_sendCommandToServer($id, "velocity reload")){
+                    $result['reloaded'] = true;
+                    $result['restartNeeded'] = false;
+                }
+            }
+            foreach($result['proxies'] as $proxyId){
+                $proxyStats = self::$serverStats[$proxyId] ?? null;
+                if(is_array($proxyStats) && in_array($proxyStats['state'] ?? "stopped", ["online", "starting"], true)){
+                    self::manager_sendCommandToServer($proxyId, "velocity reload");
+                }
+            }
+            $result['restartNeeded'] = $result['restartNeeded'] && $running;
+            if($result['changed'] !== []){
+                $serverStats['newoutput'] .= self::manager_message(1, "Settings changed: " . implode(", ", $result['changed']), $id);
+            }
+            return $result;
+        }
         elseif($action === "whitelistSet"){
             if(!is_array($extra)){
                 return [
@@ -3139,6 +3182,441 @@ class mcservers{
         }
 
         return $states;
+    }
+
+    //Settings page
+    /**
+     * Describes the common settings (files/specialSettingsInfo.json, the entries with a label).
+     */
+    public static function specialSettingsInfo():array|false{
+        return json::readFile('packages/mcservers/files/specialSettingsInfo.json');
+    }
+    /**
+     * Where each common setting of a server is kept: mcservers itself, server.properties, or a special setting of its type (such as velocity.toml).
+     *
+     * @return array key => ['meta' => specialSettingsInfo() entry, 'kind' => "builtin", "property" or "special", 'property' => server.properties key, 'portOf' => true if it is the port part of bind].
+     */
+    private static function commonSettingSources(string $id, array $info):array{
+        $meta = self::specialSettingsInfo();
+        if(!is_array($meta)){
+            return [];
+        }
+        // Servers made before a type had a special setting are given its mapping.
+        $typeInfo = self::serverTypeInfo((string) ($info['version']['type'] ?? ""), (string) ($info['version']['version'] ?? ""), $info['version']['specialVersion'] ?? null);
+        $special = array_replace(is_array($typeInfo['specialSettings'] ?? null) ? $typeInfo['specialSettings'] : [], is_array($info['specialSettings'] ?? null) ? $info['specialSettings'] : []);
+        $hasProperties = ($info['spec']['hasPropertiesFile'] ?? false) === true;
+
+        $sources = [];
+        foreach($meta as $key => $setting){
+            if(!is_array($setting) || !isset($setting['label'])){
+                continue;
+            }
+            if(!empty($setting['builtin'])){
+                $sources[$key] = ['meta' => $setting, 'kind' => "builtin"];
+            }
+            elseif($key === "port" && !$hasProperties && isset($special['bind'])){
+                $sources[$key] = ['meta' => $setting, 'kind' => "special", 'special' => "bind", 'portOf' => true];
+            }
+            elseif(isset($special[$key]) && !($hasProperties && isset($setting['property']))){
+                $sources[$key] = ['meta' => $setting, 'kind' => "special", 'special' => $key];
+            }
+            elseif($hasProperties && isset($setting['property'])){
+                $sources[$key] = ['meta' => $setting, 'kind' => "property", 'property' => $setting['property']];
+            }
+        }
+        if($special !== ($info['specialSettings'] ?? [])){
+            $needed = array_filter($sources, fn($source) => $source['kind'] === "special");
+            foreach($needed as $source){
+                if(!isset($info['specialSettings'][$source['special']]) && isset($special[$source['special']])){
+                    $info['specialSettings'][$source['special']] = $special[$source['special']];
+                    self::setServerInfo($id, $info);
+                }
+            }
+        }
+        return $sources;
+    }
+    /**
+     * Reads a value from server.properties as text, undoing Java's escapes such as §.
+     */
+    private static function unescapeProperty(string $value):string{
+        // \uD83D\uDE00 style pairs make one character above U+FFFF.
+        $value = (string) preg_replace_callback('/\\\\u([dD][89abAB][0-9a-fA-F]{2})\\\\u([dD][c-fC-F][0-9a-fA-F]{2})/', function($m){
+            return self::utf8Char(0x10000 + ((hexdec($m[1]) - 0xD800) << 10) + (hexdec($m[2]) - 0xDC00));
+        }, $value);
+        return (string) preg_replace_callback('/\\\\(u([0-9a-fA-F]{4})|.)/s', function($m){
+            if(isset($m[2]) && $m[2] !== ""){
+                return self::utf8Char((int) hexdec($m[2]));
+            }
+            return match($m[1]){"n" => "\n", "t" => "\t", "r" => "\r", "f" => "\f", default => $m[1]};
+        }, $value);
+    }
+    /**
+     * A character as UTF-8 from its code point (without mbstring, which isn't always loaded).
+     */
+    private static function utf8Char(int $code):string{
+        if($code < 0x80){
+            return chr($code);
+        }
+        if($code < 0x800){
+            return chr(0xC0 | ($code >> 6)) . chr(0x80 | ($code & 0x3F));
+        }
+        if($code < 0x10000){
+            return chr(0xE0 | ($code >> 12)) . chr(0x80 | (($code >> 6) & 0x3F)) . chr(0x80 | ($code & 0x3F));
+        }
+        return chr(0xF0 | ($code >> 18)) . chr(0x80 | (($code >> 12) & 0x3F)) . chr(0x80 | (($code >> 6) & 0x3F)) . chr(0x80 | ($code & 0x3F));
+    }
+    /**
+     * Escapes text for server.properties, writing anything outside plain ASCII as \uXXXX so every Minecraft version reads it the same.
+     */
+    private static function escapeProperty(string $value):string{
+        $value = str_replace(["\\", "\n", "\r", "\t"], ["\\\\", "\\n", "\\r", "\\t"], $value);
+        return (string) preg_replace_callback('/[^\x20-\x7E]/u', function($m){
+            $bytes = array_values(unpack('C*', $m[0]));
+            $count = count($bytes);
+            $code = $count === 1 ? $bytes[0] : ($count === 2 ? (($bytes[0] & 0x1F) << 6) | ($bytes[1] & 0x3F)
+                : ($count === 3 ? (($bytes[0] & 0x0F) << 12) | (($bytes[1] & 0x3F) << 6) | ($bytes[2] & 0x3F)
+                : (($bytes[0] & 0x07) << 18) | (($bytes[1] & 0x3F) << 12) | (($bytes[2] & 0x3F) << 6) | ($bytes[3] & 0x3F)));
+            if($code >= 0x10000){
+                $code -= 0x10000;
+                return sprintf("\\u%04X\\u%04X", 0xD800 | ($code >> 10), 0xDC00 | ($code & 0x3FF));
+            }
+            return sprintf("\\u%04X", $code);
+        }, $value);
+    }
+    /**
+     * The settings for the website's Settings page, with their current values.
+     *
+     * @param string $id The server's id.
+     * @return array|false ['settings' => a list of ['key', 'label', 'group' ("general", "world" or "players"), 'type' ("string", "integer", "boolean" or "select"),
+     *                     'value', 'default', 'options' (for select: a list of [value, label]), 'min', 'max', 'unit', 'desc', 'restart'],
+     *                     'missing' => why some couldn't be read (such as server.properties not being made yet), or null, 'worlds' => the world folders the server has].
+     */
+    public static function commonSettings(string $id):array|false{
+        $info = self::validateId($id, false) ? self::serverInfo($id) : false;
+        $dir = is_array($info) ? self::serverDir($id) : false;
+        if(!is_array($info) || !is_string($dir)){
+            return false;
+        }
+        $sources = self::commonSettingSources($id, $info);
+        $properties = ($info['spec']['hasPropertiesFile'] ?? false) === true ? self::parseServerPropertiesFile($id) : false;
+        $propertiesInfo = self::serverPropertiesFileInfo();
+        $missing = null;
+
+        $settings = [];
+        foreach($sources as $key => $source){
+            $meta = $source['meta'];
+            $value = null;
+            if($source['kind'] === "builtin"){
+                $value = $key === "name" ? (string) ($info['name'] ?? "") : (int) ($info['run']['maxMem'] ?? 0);
+            }
+            elseif($source['kind'] === "property"){
+                if(!is_array($properties)){
+                    $missing = "Some settings are in server.properties, which is made the first time the server starts.";
+                    continue;
+                }
+                if(!array_key_exists($source['property'], $properties)){
+                    continue; // Such as simulation-distance on versions before 1.18
+                }
+                $value = self::unescapeProperty((string) $properties[$source['property']]);
+            }
+            else{
+                $value = self::specialSetting($id, $source['special'], "read");
+                if($value === null){
+                    $missing = "Some settings are in files made the first time the server starts.";
+                    continue;
+                }
+                if(!empty($source['portOf'])){
+                    $value = preg_match('/:(\d+)$/', (string) $value, $m) === 1 ? (int) $m[1] : null;
+                }
+            }
+
+            $type = (string) ($meta['type'] ?? "string");
+            if($type === "integer"){
+                $value = is_numeric($value) ? (int) $value : $value;
+            }
+            elseif($type === "boolean"){
+                $value = $value === true || $value === "true";
+            }
+            $setting = [
+                'key' => $key,
+                'label' => (string) $meta['label'],
+                'group' => (string) ($meta['group'] ?? "general"),
+                'type' => $type,
+                'value' => $value,
+                'default' => $meta['default'] ?? (isset($source['property']) ? ($propertiesInfo[$source['property']]['default'] ?? null) : null),
+                'min' => $meta['min'] ?? null,
+                'max' => $meta['max'] ?? null,
+                'maxLength' => $meta['maxLength'] ?? null,
+                'unit' => $meta['unit'] ?? null,
+                'desc' => (string) ($meta['desc'] ?? ""),
+                'restart' => !empty($meta['restart']),
+                'options' => null
+            ];
+            if($type === "select"){
+                $names = array_values((array) ($meta['options'] ?? []));
+                // Older versions (before 1.13) use numbers for these.
+                $numeric = is_string($value) && ctype_digit($value);
+                $setting['options'] = array_map(fn($index, $name) => [$numeric ? (string) $index : $name, ucfirst($name)], array_keys($names), $names);
+            }
+            $settings[] = $setting;
+        }
+
+        $worlds = [];
+        foreach(glob(self::joinPath($dir, "*", "level.dat")) ?: [] as $levelFile){
+            $worlds[] = basename(dirname($levelFile));
+        }
+        sort($worlds);
+
+        return ['settings' => $settings, 'missing' => $missing, 'worlds' => $worlds];
+    }
+    /**
+     * Changes common settings, see commonSettings(). The manager's setSettings action also tells running servers and proxies.
+     *
+     * @param string $id The server's id.
+     * @param array $changes key => new value.
+     * @return array ['success' => bool, 'error' => string, 'changed' => keys that changed, 'restartNeeded' => whether a running server needs a restart for them, 'proxies' => ids of proxies given a new port].
+     */
+    public static function setCommonSettings(string $id, array $changes):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'changed' => [], 'restartNeeded' => false, 'proxies' => []];
+        $current = self::commonSettings($id);
+        $info = is_array($current) ? self::serverInfo($id) : false;
+        if(!is_array($current) || !is_array($info)){
+            return $fail("Server " . $id . " couldn't be read");
+        }
+        $sources = self::commonSettingSources($id, $info);
+        $settings = [];
+        foreach($current['settings'] as $setting){
+            $settings[$setting['key']] = $setting;
+        }
+
+        // Check everything first, so nothing is half saved.
+        $values = [];
+        foreach($changes as $key => $value){
+            $setting = $settings[$key] ?? null;
+            if($setting === null){
+                return $fail("\"" . $key . "\" isn't a setting this server has");
+            }
+            $label = $setting['label'];
+            if($setting['type'] === "integer"){
+                if(is_string($value) && preg_match('/^-?\d+$/', trim($value)) === 1){
+                    $value = (int) trim($value);
+                }
+                if(!is_int($value) || ($setting['min'] !== null && $value < $setting['min']) || ($setting['max'] !== null && $value > $setting['max'])){
+                    return $fail($label . " must be a whole number" . ($setting['min'] !== null ? " from " . $setting['min'] . " to " . $setting['max'] : ""));
+                }
+            }
+            elseif($setting['type'] === "boolean"){
+                if(!is_bool($value)){
+                    return $fail($label . " must be on or off");
+                }
+            }
+            elseif($setting['type'] === "select"){
+                if(!in_array($value, array_column($setting['options'], 0), true)){
+                    return $fail($label . " must be one of " . implode(", ", array_column($setting['options'], 1)));
+                }
+            }
+            else{
+                if(!is_string($value) || preg_match('//u', $value) !== 1 || ($setting['maxLength'] !== null && preg_match_all('/./us', $value) > $setting['maxLength'])){
+                    return $fail($label . " must be text of at most " . $setting['maxLength'] . " characters");
+                }
+                if(preg_match('/[\x00-\x09\x0B-\x1F\x7F]/', $value) === 1){
+                    return $fail($label . " can't contain control characters");
+                }
+            }
+            if($value === $setting['value']){
+                continue;
+            }
+            $values[$key] = $value;
+        }
+
+        if(isset($values['name']) && trim($values['name']) === ""){
+            return $fail("The server name can't be empty");
+        }
+        if(isset($values['worldName'])){
+            $world = $values['worldName'];
+            if(trim($world) === "" || $world === "." || $world === ".." || preg_match('/[\/\\\\:*?"<>|\n]/', $world) === 1){
+                return $fail("The world name must be a folder name, without / \\ : * ? \" < > |");
+            }
+        }
+        if(isset($values['maxMem']) && (int) ($info['run']['minMem'] ?? 0) > $values['maxMem']){
+            return $fail("The memory can't be less than the server's minimum memory (" . $info['run']['minMem'] . " MB)");
+        }
+        $proxies = [];
+        if(isset($values['port'])){
+            $port = $values['port'];
+            foreach(self::allServers() ?: [] as $otherId){
+                $otherId = (string) $otherId;
+                if($otherId !== $id && self::serverPort($otherId) === $port){
+                    return $fail("Port " . $port . " is already used by server " . $otherId);
+                }
+            }
+            $properties = self::parseServerPropertiesFile($id);
+            if(is_array($properties) && (string) ($properties['rcon.port'] ?? "") === (string) $port){
+                return $fail("Port " . $port . " is this server's RCON port");
+            }
+            // Proxies that send players to this server are given its new port after it changes.
+            foreach(self::allServers() ?: [] as $proxyId){
+                $proxyId = (string) $proxyId;
+                if($proxyId !== $id && self::isProxy($proxyId)){
+                    $routes = self::proxyRoutes($proxyId);
+                    if(is_array($routes) && in_array($id, array_map('strval', array_filter($routes['serverIds'], 'is_string')), true)){
+                        $proxies[] = $proxyId;
+                    }
+                }
+            }
+        }
+        if($values === []){
+            return ['success' => true, 'error' => "", 'changed' => [], 'restartNeeded' => false, 'proxies' => []];
+        }
+
+        $propertyEdits = [];
+        foreach($values as $key => $value){
+            $source = $sources[$key];
+            if($source['kind'] === "builtin"){
+                if($key === "name"){
+                    $info['name'] = trim($value);
+                }
+                else{
+                    $info['run']['maxMem'] = $value;
+                }
+            }
+            elseif($source['kind'] === "property"){
+                $propertyEdits[$source['property']] = is_bool($value) ? ($value ? "true" : "false") : self::escapeProperty((string) $value);
+            }
+            else{
+                if(!empty($source['portOf'])){
+                    $bind = (string) self::specialSetting($id, "bind", "read");
+                    $host = preg_match('/^(.*):\d+$/', $bind, $m) === 1 ? $m[1] : "0.0.0.0";
+                    $value = $host . ":" . $value;
+                }
+                if(!self::specialSetting($id, $source['special'], "write", $value, true)){
+                    return $fail("Failed to save " . $settings[$key]['label']);
+                }
+            }
+        }
+        if(isset($values['name']) || isset($values['maxMem'])){
+            if(!self::setServerInfo($id, $info)){
+                return $fail("Failed to save mcserversInfo.json");
+            }
+        }
+        if($propertyEdits !== [] && !self::editServerPropertiesFile($id, $propertyEdits)){
+            return $fail("Failed to save server.properties");
+        }
+
+        $updatedProxies = [];
+        foreach($proxies as $proxyId){
+            $result = self::proxyFix($proxyId, "proxyAddresses");
+            if(!empty($result['success'])){
+                $updatedProxies[] = $proxyId;
+            }
+            else{
+                mklog(2, "Failed to give proxy " . $proxyId . " the new port of server " . $id . ": " . ($result['error'] ?? ""));
+            }
+        }
+
+        $restartNeeded = false;
+        foreach(array_keys($values) as $key){
+            if($settings[$key]['restart']){
+                $restartNeeded = true;
+            }
+        }
+        return ['success' => true, 'error' => "", 'changed' => array_keys($values), 'restartNeeded' => $restartNeeded, 'proxies' => $updatedProxies];
+    }
+
+    //Memory
+    private static $systemMemoryCache = null;
+    private static $kernel32Memory = null;
+    /**
+     * The memory of the computer running the servers.
+     *
+     * @return array|null ['total' => MB, 'available' => MB that programs can still use], or null if it can't be read.
+     */
+    public static function systemMemory():?array{
+        if(self::$systemMemoryCache !== null && microtime(true) - self::$systemMemoryCache['time'] < 2){
+            return self::$systemMemoryCache['memory'];
+        }
+        $memory = null;
+        if(PHP_OS_FAMILY === "Windows"){
+            $memory = self::windowsMemory();
+        }
+        else{
+            $info = @file_get_contents("/proc/meminfo");
+            if(is_string($info) && preg_match('/^MemTotal:\s+(\d+)/m', $info, $total) === 1){
+                $available = preg_match('/^MemAvailable:\s+(\d+)/m', $info, $m) === 1 ? (int) $m[1] : null;
+                if($available === null){
+                    // Linux before 3.14 has no MemAvailable.
+                    preg_match_all('/^(MemFree|Buffers|Cached):\s+(\d+)/m', $info, $parts);
+                    $available = array_sum(array_map('intval', $parts[2]));
+                }
+                $memory = ['total' => intdiv((int) $total[1], 1024), 'available' => intdiv($available, 1024)];
+            }
+        }
+        self::$systemMemoryCache = ['time' => microtime(true), 'memory' => $memory];
+        return $memory;
+    }
+    private static function windowsMemory():?array{
+        if(self::$kernel32Memory === null){
+            self::$kernel32Memory = false;
+            if(PHP_INT_SIZE === 8 && extension_loaded('ffi')){
+                try{
+                    self::$kernel32Memory = FFI::cdef('
+                        typedef struct {
+                            uint32_t dwLength; uint32_t dwMemoryLoad;
+                            uint64_t ullTotalPhys; uint64_t ullAvailPhys; uint64_t ullTotalPageFile; uint64_t ullAvailPageFile;
+                            uint64_t ullTotalVirtual; uint64_t ullAvailVirtual; uint64_t ullAvailExtendedVirtual;
+                        } MEMORYSTATUSEX;
+                        int GlobalMemoryStatusEx(MEMORYSTATUSEX* buffer);
+                    ', 'kernel32.dll');
+                }
+                catch(Throwable $e){
+                    mklog(2, "Could not use the ffi extension to read the memory, PowerShell is used instead which is slower: " . $e->getMessage());
+                }
+            }
+        }
+        if(self::$kernel32Memory instanceof FFI){
+            $status = self::$kernel32Memory->new('MEMORYSTATUSEX');
+            $status->dwLength = FFI::sizeof($status);
+            if(self::$kernel32Memory->GlobalMemoryStatusEx(FFI::addr($status))){
+                return ['total' => intdiv((int) $status->ullTotalPhys, 1048576), 'available' => intdiv((int) $status->ullAvailPhys, 1048576)];
+            }
+        }
+        $out = [];
+        exec('powershell -NoProfile -NonInteractive -Command "$o = Get-CimInstance Win32_OperatingSystem; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory)\""', $out);
+        if(isset($out[0]) && preg_match('/^(\d+)\s+(\d+)/', trim($out[0]), $m) === 1){
+            return ['total' => intdiv((int) $m[1], 1024), 'available' => intdiv((int) $m[2], 1024)];
+        }
+        return null;
+    }
+    /**
+     * How the computer's memory is used, for the website's server list.
+     *
+     * @return array ['total', 'available', 'servers' (MB used by all running servers), 'other' (MB used by everything else), 'perServer' => id => MB], all null if the computer's memory can't be read.
+     */
+    public static function memoryOverview():array{
+        static $cache = null;
+        if($cache !== null && microtime(true) - $cache['time'] < 2){
+            return $cache['overview'];
+        }
+        $perServer = [];
+        foreach(self::$serverStats as $serverId => $stats){
+            if(($stats['state'] ?? "stopped") !== "stopped" && is_numeric($stats['pid'] ?? null)){
+                $used = sysenv::processMemory((int) $stats['pid']);
+                if($used !== null){
+                    $perServer[(string) $serverId] = $used;
+                }
+            }
+        }
+        $memory = self::systemMemory();
+        $servers = array_sum($perServer);
+        $overview = [
+            'total' => $memory['total'] ?? null,
+            'available' => $memory['available'] ?? null,
+            'servers' => $servers,
+            'other' => $memory === null ? null : max(0, $memory['total'] - $memory['available'] - $servers),
+            'perServer' => $perServer
+        ];
+        $cache = ['time' => microtime(true), 'overview' => $overview];
+        return $overview;
     }
 
     //Whitelists
