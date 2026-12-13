@@ -11,6 +11,8 @@ class mcservers{
     private static $backupJobs = [];         // server id => backup job, done one at a time in the order they were asked for
     private static $backupResults = [];      // server id => how its last backup job went
     private static $lastAutoBackupCheck = 0;
+    private static $pendingWhitelistSettings = [];
+    private const BACKUP_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
     private static $invalidBackupTimeWarned = [];
     //CLI functions
     /**
@@ -1650,6 +1652,19 @@ class mcservers{
                 return null;
             }
 
+            // A single TOML value is changed in place, keeping the file's comments and layout.
+            if($action === "write" && $settingInfo['format'] === "toml" && is_file($settingFile)){
+                $text = @file_get_contents($settingFile);
+                $newText = is_string($text) ? self::setTomlTopLevelValue($text, $settingInfo['setting'], $value) : null;
+                if(is_string($newText) && toml::parse($newText) == $existingData){
+                    if(!self::writeFileSafely($settingFile, $newText)){
+                        mklog(2,"Failed to save " . $settingFile);
+                        return null;
+                    }
+                    return true;
+                }
+            }
+
             if(!self::multiTypeWrite($settingFile, $settingInfo['format'], $existingData, true)){
                 mklog(2,"Failed to save " . $settingFile);
                 return null;
@@ -1659,6 +1674,49 @@ class mcservers{
         }
 
         return $result;
+    }
+    /**
+     * Sets a value that is outside any [table] in a TOML file's text, by changing only its line.
+     * The line is added at the top if the key isn't there yet.
+     *
+     * @return string|null The new text, or null if the value isn't a string, number or boolean, or the key is in a table.
+     */
+    private static function setTomlTopLevelValue(string $text, string $key, mixed $value):?string{
+        if(str_contains($key, "/")){
+            return null;
+        }
+        if(is_string($value)){
+            $valueText = self::tomlString($value);
+        }
+        elseif(is_bool($value)){
+            $valueText = $value ? "true" : "false";
+        }
+        elseif(is_int($value)){
+            $valueText = (string) $value;
+        }
+        elseif(is_float($value) && is_finite($value)){
+            $valueText = var_export($value, true);
+            if(preg_match('/^-?\d+$/', $valueText) === 1){
+                $valueText .= ".0";
+            }
+        }
+        else{
+            return null;
+        }
+
+        $eol = str_contains($text, "\r\n") ? "\r\n" : "\n";
+        $lines = preg_split('/\r?\n/', $text);
+        $keyPattern = '(?:' . preg_quote($key, '/') . '|"' . preg_quote($key, '/') . '"|\'' . preg_quote($key, '/') . '\')';
+        foreach($lines as $i => $line){
+            if(preg_match('/^\s*\[/', $line) === 1){
+                break;
+            }
+            if(preg_match('/^(\s*' . $keyPattern . '\s*=\s*)/', $line, $m) === 1){
+                $lines[$i] = $m[1] . $valueText;
+                return implode($eol, $lines);
+            }
+        }
+        return self::tomlKey($key) . " = " . $valueText . $eol . $text;
     }
     private static function saferEval(string $function):mixed{
         try{
@@ -1724,18 +1782,7 @@ class mcservers{
     public static function pingServer(string $id, float $timeout=0.2):bool{
         if(self::validateId($id,false)){
             $serverInfo = self::serverInfo($id);
-            if($serverInfo['spec']['hasPropertiesFile']){
-                $properties = self::parseServerPropertiesFile($id);
-                if(is_array($properties) && isset($properties['server-port'])){
-                    $port = $properties['server-port'];
-                }
-            }
-            
-            if(!isset($port)){
-                $port = "21" . $id;
-            }
-            
-            return network::ping('localhost',$port,$timeout);
+            return network::ping('127.0.0.1', self::serverPort($id), $timeout);
         }
         return false;
     }
@@ -1874,6 +1921,16 @@ class mcservers{
             self::manager_drainOutput($id);
         }
 
+        // enforce-whitelist is set once a running server has saved its server.properties after "whitelist on/off".
+        foreach(self::$pendingWhitelistSettings as $pendingId => $pending){
+            if(time() >= $pending['due']){
+                unset(self::$pendingWhitelistSettings[$pendingId]);
+                if(!self::setWhitelistEnabled((string) $pendingId, $pending['enabled'])){
+                    mklog(2, "Failed to save the whitelist settings of server " . $pendingId);
+                }
+            }
+        }
+
         if(time() - self::$lastAutoBackupCheck >= 30){
             self::$lastAutoBackupCheck = time();
             self::manager_scheduleAutoBackups();
@@ -2002,6 +2059,28 @@ class mcservers{
                     "--0"
                 ]
             ],
+            "whitelists" => [
+                "function" => "mcservers::whitelists"
+            ],
+            "backupOverview" => [
+                "function" => "mcservers::backupOverview",
+                "args" => [
+                    "--0",
+                ]
+            ],
+            "setAutoBackupSettings" => [
+                "function" => "mcservers::setAutoBackupSettings",
+                "args" => [
+                    "--0",
+                    "--1",
+                ]
+            ],
+            "lookupPlayer" => [
+                "function" => "mcservers::lookupPlayer",
+                "args" => [
+                    "--0",
+                ]
+            ],
             "serverInfo" => [
                 "function" => "mcservers::serverInfo",
                 "args" => [
@@ -2117,7 +2196,8 @@ class mcservers{
                 "backupFile" => null,
                 "lastBackupExit" => null,
                 "prerun" => false,
-                "gamePortSince" => null
+                "gamePortSince" => null,
+                "startSettings" => null
             ];
         }
         if(!isset(self::$serverStats[$id])){
@@ -2167,7 +2247,7 @@ class mcservers{
 
         if($action === "start" && $extra === "prerun"){
             if($serverInfo['setup']['startServerToMakeConfigFiles']){
-                if(network::ping("localhost", $serverInfo['spec']['defaultPort'], 0.100)){
+                if(network::ping("127.0.0.1", $serverInfo['spec']['defaultPort'], 0.100)){
                     return [
                         'success' => false,
                         'error' => 'Port already in use'
@@ -2357,12 +2437,24 @@ class mcservers{
                 }
             }
 
+            if(($serverInfo['version']['type'] ?? null) === "velocity"){
+                $repairedHosts = self::repairVelocityToml($id);
+                if($repairedHosts === null){
+                    $serverStats['newoutput'] .= self::manager_message(2, "velocity.toml couldn't be read or repaired", $id);
+                }
+                elseif($repairedHosts !== []){
+                    $serverStats['newoutput'] .= self::manager_message(2, "Repaired the forced hosts in velocity.toml, which an older toml package had saved wrongly: " . implode(", ", $repairedHosts), $id);
+                }
+            }
             if($extra !== "prerun"){
                 $repaired = self::repairRconProperties($id, $serverInfo);
                 if($repaired !== []){
                     $serverStats['newoutput'] .= self::manager_message(2, "server.properties had lost its RCON settings, so mcservers couldn't tell when the server is online, set them again: " . implode(", ", $repaired), $id);
                 }
             }
+            // What it starts with, so a later change that needs a restart can be spotted (Minecraft rewrites server.properties itself as it starts).
+            $localServerStats['startSettings'] = $extra === "prerun" ? null : self::proxyRelevantSettings($id);
+
             // Read server.properties again, it may have been changed while the server was stopped.
             if(($serverInfo['spec']['hasPropertiesFile'] ?? false) === true){
                 $properties = self::parseServerPropertiesFile($id);
@@ -2577,6 +2669,168 @@ class mcservers{
                 'name' => $name
             ];
         }
+        elseif($action === "queueRestart"){
+            // Stops the server (warning players first) and starts it again. extra: ['warnSeconds' => 10, 'message' => ...]
+            if(isset(self::$backupJobs[$id])){
+                return [
+                    'success' => false,
+                    'error' => "A backup or restart of this server is already waiting or in progress"
+                ];
+            }
+            $warnSeconds = (is_array($extra) && is_numeric($extra['warnSeconds'] ?? null)) ? min(max((int) $extra['warnSeconds'], 0), 3600) : 10;
+            $delay = $serverStats['state'] === "online" ? $warnSeconds : 0;
+            $message = (is_array($extra) && is_string($extra['message'] ?? null)) ? trim(preg_replace('/[\x00-\x1F\x7F]+/', ' ', $extra['message'])) : "";
+            $message = preg_match('/^.{0,200}/su', $message, $match) === 1 ? $match[0] : substr($message, 0, 200);
+
+            self::$backupJobs[$id] = self::newBackupJob("restart", false, $delay, $message, "restart");
+            $serverStats['newoutput'] .= self::manager_message(1, "Restart" . ($delay > 0 ? " in " . self::durationText($delay) : "") . " queued", $id);
+            if($delay > 0){
+                self::manager_sendBackupWarnings($id, $delay);
+            }
+            return [
+                'success' => true
+            ];
+        }
+        elseif($action === "whitelistSet"){
+            if(!is_array($extra)){
+                return [
+                    'success' => false,
+                    'error' => "Nothing to change was given"
+                ];
+            }
+            $whitelist = self::whitelistInfo($id);
+            if($whitelist === false){
+                return [
+                    'success' => false,
+                    'error' => "Server " . $id . " has no whitelist mcservers can change"
+                ];
+            }
+            $running = in_array($serverStats['state'], ["online", "starting"], true);
+            $add = is_array($extra['add'] ?? null) ? $extra['add'] : [];
+            $remove = is_array($extra['remove'] ?? null) ? $extra['remove'] : [];
+
+            $result = self::editWhitelist($id, $add, $remove);
+            if(!$result['success']){
+                return $result;
+            }
+            $done = [];
+            if($add !== []){
+                $done[] = "added " . implode(", ", array_map(fn($player) => (string) ($player['name'] ?? "?"), $add));
+            }
+            if($remove !== []){
+                $done[] = "removed " . count($remove) . " player" . (count($remove) === 1 ? "" : "s");
+            }
+
+            $enabled = $extra['enabled'] ?? null;
+            if(is_bool($enabled)){
+                $sent = false;
+                if($running && $whitelist['kind'] === "server"){
+                    // The server saves server.properties from what it has in memory when its whitelist is turned on or off,
+                    // so enforce-whitelist (which has no command) is written to the file a few seconds after.
+                    $sent = self::manager_sendCommandToServer($id, "whitelist " . ($enabled ? "on" : "off"));
+                    if($sent){
+                        self::$pendingWhitelistSettings[$id] = ['due' => time() + 5, 'enabled' => $enabled];
+                    }
+                }
+                if(!$sent && !self::setWhitelistEnabled($id, $enabled)){
+                    return [
+                        'success' => false,
+                        'error' => $whitelist['kind'] === "server" ? "Failed to change server.properties, start the server once to make it" : "Failed to change the Global Whitelist plugin's config.properties"
+                    ];
+                }
+                $result['changed'] = true;
+                $done[] = "turned " . ($enabled ? "on" : "off");
+            }
+
+            // A running server reads its whitelist again, and kicks players no longer on it if enforce-whitelist is on.
+            $result['reloaded'] = false;
+            if($running && $result['changed']){
+                $result['reloaded'] = self::manager_sendCommandToServer($id, $whitelist['kind'] === "server" ? "whitelist reload" : "globalwhitelist reload");
+            }
+            if($result['changed']){
+                $serverStats['newoutput'] .= self::manager_message(1, "Whitelist " . implode(", ", $done), $id);
+            }
+
+            $info = self::whitelistInfo($id);
+            if(is_array($info) && is_bool($enabled)){
+                $info['enabled'] = $enabled;
+                $info['enforced'] = $enabled;
+            }
+            $result['whitelist'] = $info;
+            return $result;
+        }
+        elseif($action === "proxyRoutes"){
+            $routes = self::proxyRoutes($id);
+            return $routes === false ? ['success' => false, 'error' => "This isn't a Velocity proxy, or its velocity.toml couldn't be read (it is made the first time the proxy starts)"] : ['success' => true, 'routes' => $routes];
+        }
+        elseif($action === "proxySaveRoutes"){
+            if(!is_array($extra) || !is_array($extra['routes'] ?? null)){
+                return [
+                    'success' => false,
+                    'error' => "No routes were given"
+                ];
+            }
+            $default = $extra['default'] ?? null;
+            $result = self::setProxyRoutes($id, $extra['routes'], is_array($default) || is_string($default) ? $default : null, is_array($extra['keep'] ?? null) ? $extra['keep'] : []);
+            if(!$result['success']){
+                return $result;
+            }
+
+            // A running proxy picks up the new routes without restarting.
+            $result['reloaded'] = false;
+            if(in_array($serverStats['state'], ["online", "starting"], true)){
+                $result['reloaded'] = self::manager_sendCommandToServer($id, "velocity reload");
+            }
+            // Servers that were given server-ip=127.0.0.1 while running need a restart for it.
+            $result['restartNeeded'] = array_values(array_filter($result['serverIpChanged'], fn($serverId) => (self::$serverStats[$serverId]['state'] ?? "stopped") !== "stopped"));
+            $serverStats['newoutput'] .= self::manager_message(1, "Routes saved" . ($result['reloaded'] ? ", reloading the proxy's settings" : ""), $id);
+            return $result;
+        }
+        elseif($action === "proxyChecks"){
+            $routes = self::proxyRoutes($id);
+            $startSettings = [];
+            $states = [];
+            foreach(is_array($routes) ? array_filter($routes['serverIds']) : [] as $serverId){
+                self::manager_run((string) $serverId, "thisIsNotAnAction");
+                $states[$serverId] = self::$serverStats[$serverId]['state'] ?? "stopped";
+                if(in_array($states[$serverId], ["online", "starting"], true) && is_array(self::$localServerStats[$serverId]['startSettings'] ?? null)){
+                    $startSettings[$serverId] = self::$localServerStats[$serverId]['startSettings'];
+                }
+            }
+            $checks = self::proxyChecks($id, $startSettings);
+            if($checks === false){
+                return [
+                    'success' => false,
+                    'error' => "This isn't a Velocity proxy"
+                ];
+            }
+            foreach($checks['servers'] as $serverId => &$server){
+                $server['state'] = $states[$serverId] ?? "stopped";
+                $server['job'] = self::backupJobSummary((string) $serverId);
+            }
+            unset($server);
+            return [
+                'success' => true,
+                'checks' => $checks,
+                'proxyState' => $serverStats['state']
+            ];
+        }
+        elseif($action === "proxyFix"){
+            $fix = (is_array($extra) && is_string($extra['fix'] ?? null)) ? $extra['fix'] : "";
+            $serverId = (is_array($extra) && is_string($extra['server'] ?? null) && $extra['server'] !== "") ? $extra['server'] : null;
+            $result = self::proxyFix($id, $fix, $serverId);
+            if($result['success']){
+                $serverStats['newoutput'] .= self::manager_message(1, "Fixed " . $fix . ($serverId === null ? "" : " for server " . $serverId), $id);
+            }
+            // A restart is only needed if it is running.
+            if($result['restart'] !== null && (self::$serverStats[$result['restart']]['state'] ?? "stopped") === "stopped" && $result['restart'] !== $id){
+                $result['restart'] = null;
+            }
+            if($result['restart'] === $id && $serverStats['state'] === "stopped"){
+                $result['restart'] = null;
+            }
+            return $result;
+        }
         elseif($action === "cancelBackup"){
             if(!isset(self::$backupJobs[$id])){
                 return [
@@ -2594,7 +2848,7 @@ class mcservers{
 
             unset(self::$backupJobs[$id]);
             $serverStats['newoutput'] .= self::manager_message(1, "Backup " . $job['name'] . " cancelled", $id);
-            if($serverStats['state'] === "online" && $job['firstWarningLeft'] !== null){
+            if($serverStats['state'] === "online" && $job['firstWarningLeft'] !== null && self::canSay($id)){
                 self::manager_sendCommandToServer($id, "say The backup has been cancelled, the server is not restarting");
             }
             return [
@@ -2661,7 +2915,7 @@ class mcservers{
         if(isset($serverPropertiesFile['enable-rcon']) && !(isset(self::$localServerStats[$id]['prerun']) && is_int(self::$localServerStats[$id]['prerun']))){
             if($serverPropertiesFile['enable-rcon'] === "true"){
                 if(isset($serverPropertiesFile['rcon.port'])){
-                    self::$serverStats[$id]['lastRconPingResult'] = network::ping("localhost", $serverPropertiesFile['rcon.port'], 0.100);
+                    self::$serverStats[$id]['lastRconPingResult'] = network::ping("127.0.0.1", $serverPropertiesFile['rcon.port'], 0.100);
                 }
             }
         }
@@ -2670,10 +2924,10 @@ class mcservers{
         self::$serverStats[$id]['lastPingResult'] = false;
 
         if(isset(self::$localServerStats[$id]['prerun']) && is_int(self::$localServerStats[$id]['prerun'])){
-            self::$serverStats[$id]['lastPingResult'] = network::ping("localhost", self::$localServerStats[$id]['prerun'], 0.100);
+            self::$serverStats[$id]['lastPingResult'] = network::ping("127.0.0.1", self::$localServerStats[$id]['prerun'], 0.100);
         }
         elseif(isset($serverPropertiesFile['server-port'])){
-            self::$serverStats[$id]['lastPingResult'] = network::ping("localhost", $serverPropertiesFile['server-port'], 0.100);
+            self::$serverStats[$id]['lastPingResult'] = network::ping("127.0.0.1", $serverPropertiesFile['server-port'], 0.100);
         }
         else{
             $port = "21" . $id;
@@ -2686,7 +2940,7 @@ class mcservers{
                 }
             }
 
-            self::$serverStats[$id]['lastPingResult'] = network::ping("localhost", $port, 0.100);
+            self::$serverStats[$id]['lastPingResult'] = network::ping("127.0.0.1", $port, 0.100);
         }
     }
     private static function manager_sendCommandToServer(string $id, string $command):bool{
@@ -2867,11 +3121,983 @@ class mcservers{
         return $states;
     }
 
+    //Whitelists
+    /**
+     * The whitelist file mcservers manages for a server: whitelist.json for Minecraft servers,
+     * or the Global Whitelist plugin's whitelist.json for a Velocity proxy that has it.
+     *
+     * @return array|false ['kind' => "server" or "globalwhitelist", 'file' => the whitelist file, 'config' => the file with its on/off setting], or false if the server has no whitelist mcservers can manage.
+     */
+    private static function whitelistFiles(string $id):array|false{
+        $info = self::serverInfo($id);
+        $dir = self::serverDir($id);
+        if(!is_array($info) || !is_string($dir)){
+            return false;
+        }
+        if(($info['spec']['hasPropertiesFile'] ?? false) === true){
+            return ['kind' => "server", 'file' => self::joinPath($dir, "whitelist.json"), 'config' => self::joinPath($dir, "server.properties")];
+        }
+        if(($info['version']['type'] ?? null) === "velocity"){
+            $pluginDir = self::joinPath($dir, "plugins", "global-whitelist");
+            $hasPlugin = is_dir($pluginDir) || (bool) array_filter(glob(self::joinPath($dir, "plugins", "*.jar")) ?: [], fn($f) => preg_match('/^global[-_ ]?whitelist/i', basename($f)) === 1);
+            if($hasPlugin){
+                return ['kind' => "globalwhitelist", 'file' => self::joinPath($pluginDir, "whitelist.json"), 'config' => self::joinPath($pluginDir, "config.properties")];
+            }
+        }
+        return false;
+    }
+    /**
+     * A UUID with dashes and in lower case, or null if it isn't one.
+     */
+    public static function normalUuid(string $uuid):?string{
+        $hex = strtolower(str_replace("-", "", trim($uuid)));
+        if(preg_match('/^[0-9a-f]{32}$/', $hex) !== 1){
+            return null;
+        }
+        return substr($hex, 0, 8) . "-" . substr($hex, 8, 4) . "-" . substr($hex, 12, 4) . "-" . substr($hex, 16, 4) . "-" . substr($hex, 20);
+    }
+    /**
+     * Whether a UUID belongs to a real (Mojang/Microsoft) account. Servers in offline mode make up version 3 UUIDs from the player's name instead.
+     */
+    public static function isAccountUuid(string $uuid):bool{
+        $uuid = self::normalUuid($uuid);
+        return $uuid !== null && $uuid[14] === "4";
+    }
+    /**
+     * Sets values in a Java .properties style file, changing only their lines (or adding them at the end).
+     */
+    private static function editPropertiesFile(string $file, array $edits):bool{
+        $text = @file_get_contents($file);
+        if(!is_string($text)){
+            $text = "";
+        }
+        $eol = str_contains($text, "\r\n") ? "\r\n" : "\n";
+        $lines = $text === "" ? [] : preg_split('/\r?\n/', rtrim($text, "\r\n"));
+        foreach($edits as $key => $value){
+            $value = is_bool($value) ? ($value ? "true" : "false") : (string) $value;
+            $found = false;
+            foreach($lines as $i => $line){
+                if(preg_match('/^\s*' . preg_quote((string) $key, '/') . '\s*=/', $line) === 1){
+                    $lines[$i] = $key . "=" . $value;
+                    $found = true;
+                }
+            }
+            if(!$found){
+                $lines[] = $key . "=" . $value;
+            }
+        }
+        return self::writeFileSafely($file, implode($eol, $lines) . $eol);
+    }
+    /**
+     * Reads a server's whitelist.
+     *
+     * @param string $id The server's id.
+     * @return array|false False if the server has no whitelist mcservers can manage, otherwise:
+     * - kind: "server" (whitelist.json and server.properties) or "globalwhitelist" (a Velocity proxy with the Global Whitelist plugin).
+     * - enabled: whether the whitelist is on (white-list), null if its settings file isn't there yet (a server that hasn't been started).
+     * - enforced: whether players are kicked when they are removed from it (enforce-whitelist), null if unknown.
+     * - players: a list of ['uuid', 'name'], sorted by name.
+     */
+    public static function whitelistInfo(string $id):array|false{
+        if(!self::validateId($id, false)){
+            return false;
+        }
+        $files = self::whitelistFiles($id);
+        if($files === false){
+            return false;
+        }
+
+        $players = [];
+        $list = is_file($files['file']) ? json_decode((string) @file_get_contents($files['file']), true) : [];
+        foreach(is_array($list) ? $list : [] as $entry){
+            $uuid = is_array($entry) && is_string($entry['uuid'] ?? null) ? self::normalUuid($entry['uuid']) : null;
+            if($uuid !== null){
+                $players[] = ['uuid' => $uuid, 'name' => is_string($entry['name'] ?? null) ? $entry['name'] : ""];
+            }
+        }
+        usort($players, fn($a, $b) => strcasecmp($a['name'], $b['name']));
+
+        $settings = is_file($files['config']) ? self::readPropertiesFile($files['config']) : false;
+        return [
+            'kind' => $files['kind'],
+            // A missing setting is off, as it is for Minecraft and the plugin.
+            'enabled' => is_array($settings) ? ($settings['white-list'] ?? "false") === "true" : null,
+            'enforced' => is_array($settings) ? ($settings['enforce-whitelist'] ?? "false") === "true" : null,
+            'players' => $players
+        ];
+    }
+    /**
+     * The whitelists of every server that has one mcservers can manage.
+     *
+     * @return array id => whitelistInfo() plus 'name' and 'type'.
+     */
+    public static function whitelists():array{
+        $all = [];
+        foreach(self::allServers() ?: [] as $id){
+            $id = (string) $id;
+            $whitelist = self::whitelistInfo($id);
+            if($whitelist === false){
+                continue;
+            }
+            $info = self::serverInfo($id);
+            $whitelist['name'] = (string) ($info['name'] ?? "Server " . $id);
+            $whitelist['type'] = (string) ($info['version']['type'] ?? "unknown");
+            $all[$id] = $whitelist;
+        }
+        return $all;
+    }
+    /**
+     * Adds and removes players from a server's whitelist file. A running server needs its whitelist reloading to use it, the whitelistSet manager action does that.
+     *
+     * @param string $id The server's id.
+     * @param array $add A list of ['uuid' => ..., 'name' => ...] to add (a player already on it gets their name updated).
+     * @param array $remove A list of UUIDs to remove.
+     * @return array ['success' => bool, 'error' => string, 'changed' => bool].
+     */
+    public static function editWhitelist(string $id, array $add=[], array $remove=[]):array{
+        $files = self::validateId($id, false) ? self::whitelistFiles($id) : false;
+        if($files === false){
+            return ['success' => false, 'error' => "Server " . $id . " has no whitelist mcservers can change", 'changed' => false];
+        }
+
+        $entries = [];
+        if(is_file($files['file'])){
+            $list = json_decode((string) @file_get_contents($files['file']), true);
+            if(!is_array($list)){
+                return ['success' => false, 'error' => "The whitelist of server " . $id . " couldn't be read", 'changed' => false];
+            }
+            foreach($list as $entry){
+                $uuid = is_array($entry) && is_string($entry['uuid'] ?? null) ? self::normalUuid($entry['uuid']) : null;
+                if($uuid !== null){
+                    $entries[$uuid] = ['uuid' => $uuid, 'name' => is_string($entry['name'] ?? null) ? $entry['name'] : ""];
+                }
+            }
+        }
+        $before = $entries;
+
+        foreach($remove as $uuid){
+            $uuid = is_string($uuid) ? self::normalUuid($uuid) : null;
+            if($uuid !== null){
+                unset($entries[$uuid]);
+            }
+        }
+        foreach($add as $player){
+            $uuid = is_array($player) && is_string($player['uuid'] ?? null) ? self::normalUuid($player['uuid']) : null;
+            $name = is_array($player) && is_string($player['name'] ?? null) ? $player['name'] : "";
+            if($uuid === null || preg_match('/^[A-Za-z0-9_]{1,16}$/', $name) !== 1){
+                return ['success' => false, 'error' => "A player to add needs a UUID and a valid name", 'changed' => false];
+            }
+            $entries[$uuid] = ['uuid' => $uuid, 'name' => $name];
+        }
+
+        if($entries === $before){
+            return ['success' => true, 'error' => "", 'changed' => false];
+        }
+        if(!is_dir(dirname($files['file']))){
+            @mkdir(dirname($files['file']), 0777, true);
+        }
+        $json = json_encode(array_values($entries), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        if(!is_string($json) || !self::writeFileSafely($files['file'], $json)){
+            return ['success' => false, 'error' => "Failed to save the whitelist of server " . $id, 'changed' => false];
+        }
+        return ['success' => true, 'error' => "", 'changed' => true];
+    }
+    /**
+     * Turns a server's whitelist on or off in its settings file (white-list and enforce-whitelist).
+     * A running server only notices after "whitelist on/off", the whitelistSet manager action does that.
+     */
+    public static function setWhitelistEnabled(string $id, bool $enabled):bool{
+        $files = self::validateId($id, false) ? self::whitelistFiles($id) : false;
+        if($files === false){
+            return false;
+        }
+        $edits = ['white-list' => $enabled ? "true" : "false", 'enforce-whitelist' => $enabled ? "true" : "false"];
+        if($files['kind'] === "server"){
+            return is_file($files['config']) && self::editServerPropertiesFile($id, $edits);
+        }
+        if(!is_dir(dirname($files['config']))){
+            @mkdir(dirname($files['config']), 0777, true);
+        }
+        return self::editPropertiesFile($files['config'], $edits);
+    }
+    /**
+     * Finds a player's account, so they can be whitelisted with their real UUID.
+     * Servers behind a proxy run with online-mode=false, so their own /whitelist add would use a made-up offline UUID for players who haven't joined them yet.
+     *
+     * @param string $player A player name or UUID.
+     * @return array ['success' => bool, 'error' => string, 'uuid' => string, 'name' => string, 'source' => "mojang" or "usercache"].
+     */
+    public static function lookupPlayer(string $player):array{
+        $player = trim($player);
+        $uuid = self::normalUuid($player);
+        if($uuid === null && preg_match('/^[A-Za-z0-9_]{1,16}$/', $player) !== 1){
+            return ['success' => false, 'error' => "\"" . $player . "\" isn't a Minecraft name or UUID", 'uuid' => "", 'name' => "", 'source' => ""];
+        }
+
+        static $cache = [];
+        $key = strtolower($uuid ?? $player);
+        if(isset($cache[$key]) && time() - $cache[$key]['time'] < 600){
+            return $cache[$key]['result'];
+        }
+
+        $urls = $uuid !== null
+            ? ["https://sessionserver.mojang.com/session/minecraft/profile/" . str_replace("-", "", $uuid)]
+            : ["https://api.mojang.com/users/profiles/minecraft/" . rawurlencode($player), "https://api.minecraftservices.com/minecraft/profile/lookup/name/" . rawurlencode($player)];
+
+        $notFound = false;
+        foreach($urls as $url){
+            $context = stream_context_create(['http' => ['timeout' => 6, 'ignore_errors' => true, 'header' => "Accept: application/json\r\nUser-Agent: PHP-CLI mcservers\r\n"]]);
+            $body = @file_get_contents($url, false, $context);
+            $status = 0;
+            $headers = function_exists('http_get_last_response_headers') ? (http_get_last_response_headers() ?? []) : ($http_response_header ?? []);
+            foreach($headers as $header){
+                if(preg_match('/^HTTP\/\S+\s+(\d{3})/', $header, $m) === 1){
+                    $status = (int) $m[1];
+                }
+            }
+            if($status === 200 && is_string($body)){
+                $data = json_decode($body, true);
+                $foundUuid = is_array($data) && is_string($data['id'] ?? null) ? self::normalUuid($data['id']) : null;
+                if($foundUuid !== null && is_string($data['name'] ?? null)){
+                    $result = ['success' => true, 'error' => "", 'uuid' => $foundUuid, 'name' => $data['name'], 'source' => "mojang"];
+                    $cache[$key] = ['time' => time(), 'result' => $result];
+                    return $result;
+                }
+            }
+            if($status === 204 || $status === 404){
+                $notFound = true;
+                break;
+            }
+        }
+
+        // Mojang couldn't be reached: a player who has joined any server in online mode, or through a proxy, is in its usercache.json with their real UUID.
+        if(!$notFound){
+            foreach(self::allServers() ?: [] as $id){
+                $dir = self::serverDir((string) $id);
+                $cacheFile = is_string($dir) ? self::joinPath($dir, "usercache.json") : "";
+                $list = is_file($cacheFile) ? json_decode((string) @file_get_contents($cacheFile), true) : null;
+                foreach(is_array($list) ? $list : [] as $entry){
+                    $entryUuid = is_array($entry) && is_string($entry['uuid'] ?? null) ? self::normalUuid($entry['uuid']) : null;
+                    if($entryUuid === null || !self::isAccountUuid($entryUuid) || !is_string($entry['name'] ?? null)){
+                        continue;
+                    }
+                    if(($uuid !== null && $entryUuid === $uuid) || ($uuid === null && strcasecmp($entry['name'], $player) === 0)){
+                        return ['success' => true, 'error' => "", 'uuid' => $entryUuid, 'name' => $entry['name'], 'source' => "usercache"];
+                    }
+                }
+            }
+        }
+
+        $result = ['success' => false, 'error' => $notFound ? "There is no Minecraft account called " . $player : "Mojang's player lookup couldn't be reached, and " . $player . " hasn't joined any of the servers yet", 'uuid' => "", 'name' => "", 'source' => ""];
+        if($notFound){
+            $cache[$key] = ['time' => time(), 'result' => $result];
+        }
+        return $result;
+    }
+    //Proxies
+    /**
+     * Whether a server is a Velocity proxy, which sends players on to other servers depending on the address they connected with.
+     */
+    public static function isProxy(string $id):bool{
+        $info = self::serverInfo($id);
+        return is_array($info) && ($info['version']['type'] ?? null) === "velocity";
+    }
+    /**
+     * The port a server listens on: server-port in server.properties, or the port of its bind setting (proxies), or 21 followed by its id.
+     */
+    public static function serverPort(string $id):int{
+        $info = self::serverInfo($id);
+        if(is_array($info) && ($info['spec']['hasPropertiesFile'] ?? false) === true){
+            $properties = self::parseServerPropertiesFile($id);
+            if(is_array($properties) && ctype_digit((string) ($properties['server-port'] ?? ""))){
+                return (int) $properties['server-port'];
+            }
+        }
+        if(is_array($info) && isset($info['specialSettings']['bind'])){
+            $bind = self::specialSetting($id, "bind", "read");
+            if(is_string($bind) && preg_match('/:(\d+)$/', $bind, $m) === 1){
+                return (int) $m[1];
+            }
+        }
+        return (int) ("21" . $id);
+    }
+    private static function proxyFile(string $proxyId, string $file):string|false{
+        $dir = self::serverDir($proxyId);
+        return is_string($dir) ? self::joinPath($dir, $file) : false;
+    }
+    /**
+     * Reads a Velocity proxy's routes from its velocity.toml.
+     *
+     * @param string $proxyId The proxy's server id.
+     * @return array|false False if it isn't a proxy or velocity.toml can't be read (it is made the first time the proxy starts), otherwise:
+     * - bind: the address and port it listens on.
+     * - servers: name => address, the servers the proxy knows (players can move between them with /server).
+     * - serverIds: name => the mcservers server id it is, or null if it isn't one.
+     * - routes: a list of ['hostname', 'servers' (names, tried in order), 'server' (the first), 'backup' (the second or null)], from forced-hosts.
+     * - try: the server names players with any other address are sent to, tried in order, [] if they are turned away.
+     * - default: the first of try, or null.
+     */
+    public static function proxyRoutes(string $proxyId):array|false{
+        if(!self::validateId($proxyId, false) || !self::isProxy($proxyId)){
+            return false;
+        }
+        $file = self::proxyFile($proxyId, "velocity.toml");
+        if(!is_string($file) || !is_file($file)){
+            return false;
+        }
+        self::repairVelocityToml($proxyId);
+        $config = toml::parseFile($file);
+        if(!is_array($config)){
+            return false;
+        }
+
+        $servers = [];
+        foreach((is_array($config['servers'] ?? null) ? $config['servers'] : []) as $name => $address){
+            if($name !== "try" && is_string($address)){
+                $servers[(string) $name] = $address;
+            }
+        }
+        $try = array_values(array_filter((array) ($config['servers']['try'] ?? []), 'is_string'));
+
+        $routes = [];
+        foreach((is_array($config['forced-hosts'] ?? null) ? $config['forced-hosts'] : []) as $hostname => $list){
+            $list = array_values(array_filter((array) $list, 'is_string'));
+            $routes[] = ['hostname' => (string) $hostname, 'servers' => $list, 'server' => $list[0] ?? null, 'backup' => $list[1] ?? null];
+        }
+
+        $serverIds = [];
+        foreach($servers as $name => $address){
+            $serverIds[$name] = self::proxyServerId($proxyId, $name, $address);
+        }
+
+        return [
+            'bind' => (string) ($config['bind'] ?? ""),
+            'servers' => $servers,
+            'serverIds' => $serverIds,
+            'routes' => $routes,
+            'try' => $try,
+            'default' => $try[0] ?? null
+        ];
+    }
+    /**
+     * Which mcservers server a proxy's server entry is: "s044" is server 044, otherwise one on this computer with the same port.
+     */
+    private static function proxyServerId(string $proxyId, string $name, string $address):?string{
+        if(preg_match('/^s(\d{3})$/', $name, $m) === 1 && $m[1] !== $proxyId && self::validateId($m[1], false)){
+            return $m[1];
+        }
+        if(preg_match('/^(127\.0\.0\.1|localhost|\[::1\]):(\d+)$/', $address, $m) === 1){
+            foreach(self::allServers() ?: [] as $id){
+                $id = (string) $id;
+                if($id !== $proxyId && !self::isProxy($id) && self::serverPort($id) === (int) $m[2]){
+                    return $id;
+                }
+            }
+        }
+        return null;
+    }
+    /**
+     * Sets a Velocity proxy's routes, only changing the [servers] and [forced-hosts] parts of its velocity.toml.
+     * Servers used by a route are given server-ip=127.0.0.1, so players can only reach them through the proxy.
+     * The proxy uses the new routes after "velocity reload", or when it next starts.
+     *
+     * @param string $proxyId The proxy's server id.
+     * @param array $routes A list of ['hostname' => ..., 'servers' => [...]]. A server is an mcservers id like "044", or the name of a server already
+     *                      in velocity.toml. Velocity tries them in order: a player goes to the next one if a server isn't running or turns them away (such as its whitelist).
+     *                      ['hostname', 'server', 'backup'] is also accepted, the same as 'servers' => [server, backup].
+     * @param array|string|null $default The servers players connecting with any other address go to, tried in order. [] or null turns them away.
+     * @param array $keep Names of servers already in velocity.toml that no route uses, to keep (players can still reach them with /server).
+     * @return array ['success' => bool, 'error' => string, 'serverIpChanged' => [ids of servers whose server-ip was set]].
+     */
+    public static function setProxyRoutes(string $proxyId, array $routes, array|string|null $default, array $keep=[]):array{
+        $current = self::proxyRoutes($proxyId);
+        if($current === false){
+            return ['success' => false, 'error' => "velocity.toml couldn't be read, start the proxy once to make it"];
+        }
+
+        $serversOut = [];
+        $usedIds = [];
+        $resolve = function(string $ref) use (&$serversOut, &$usedIds, $current, $proxyId):?string{
+            $ref = trim($ref);
+            if(preg_match('/^\d{3}$/', $ref) === 1){
+                if($ref === $proxyId || !self::validateId($ref, false) || self::isProxy($ref)){
+                    return null;
+                }
+                $name = "s" . $ref;
+                $serversOut[$name] = "127.0.0.1:" . self::serverPort($ref);
+                $usedIds[$ref] = true;
+                return $name;
+            }
+            if(isset($current['servers'][$ref])){
+                $serversOut[$ref] = $current['servers'][$ref];
+                if($current['serverIds'][$ref] !== null){
+                    $usedIds[$current['serverIds'][$ref]] = true;
+                }
+                return $ref;
+            }
+            return null;
+        };
+
+        // A list of refs => a list of names without repeats, or an error message.
+        $resolveList = function(array $refs, string $what) use ($resolve):array|string{
+            $list = [];
+            foreach($refs as $ref){
+                if(!is_string($ref) || trim($ref) === ""){
+                    continue;
+                }
+                $name = $resolve($ref);
+                if($name === null){
+                    return $what . " include \"" . trim($ref) . "\", which isn't a server this proxy can send players to";
+                }
+                if(!in_array($name, $list, true)){
+                    $list[] = $name;
+                }
+            }
+            return $list;
+        };
+
+        $forcedHosts = [];
+        foreach($routes as $route){
+            $hostname = strtolower(trim((string) ($route['hostname'] ?? "")));
+            if(strlen($hostname) > 253 || preg_match('/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/', $hostname) !== 1){
+                return ['success' => false, 'error' => "\"" . $hostname . "\" isn't a valid hostname"];
+            }
+            if(isset($forcedHosts[$hostname])){
+                return ['success' => false, 'error' => $hostname . " has more than one route"];
+            }
+            $refs = is_array($route['servers'] ?? null) ? $route['servers'] : [$route['server'] ?? "", $route['backup'] ?? ""];
+            $list = $resolveList($refs, "The servers for " . $hostname);
+            if(is_string($list)){
+                return ['success' => false, 'error' => $list];
+            }
+            if($list === []){
+                return ['success' => false, 'error' => $hostname . " has no server to send players to"];
+            }
+            $forcedHosts[$hostname] = $list;
+        }
+
+        $try = $resolveList(is_array($default) ? $default : [$default ?? ""], "The default servers");
+        if(is_string($try)){
+            return ['success' => false, 'error' => $try];
+        }
+
+        foreach($current['servers'] as $name => $address){
+            if(!isset($serversOut[$name]) && in_array($name, $keep, true)){
+                $serversOut[$name] = $address;
+            }
+        }
+
+        $serverLines = ["# Written by mcservers: the servers players can be sent to, s<id> is mcservers server <id>. Players can also move between these with /server."];
+        foreach($serversOut as $name => $address){
+            $serverLines[] = self::tomlKey($name) . " = " . self::tomlString($address);
+        }
+        $serverLines[] = "# Where players connecting with an address that has no forced host go, tried in order, empty to turn them away.";
+        $serverLines[] = "try = " . self::tomlArray($try);
+
+        $hostLines = ["# Written by mcservers: the address a player connects with => the servers to send them to, tried in order (if one isn't running or turns them away)."];
+        foreach($forcedHosts as $hostname => $list){
+            $hostLines[] = self::tomlString($hostname) . " = " . self::tomlArray($list);
+        }
+
+        $file = self::proxyFile($proxyId, "velocity.toml");
+        $text = @file_get_contents($file);
+        if(!is_string($text)){
+            return ['success' => false, 'error' => "Failed to read velocity.toml"];
+        }
+        $text = self::replaceTomlSection($text, "servers", $serverLines);
+        $text = self::replaceTomlSection($text, "forced-hosts", $hostLines);
+        if(!is_array(toml::parse($text))){
+            return ['success' => false, 'error' => "The new velocity.toml couldn't be read back, nothing was changed"];
+        }
+        if(!self::writeFileSafely($file, $text)){
+            return ['success' => false, 'error' => "Failed to save velocity.toml"];
+        }
+
+        // Only reachable through the proxy, as servers behind it don't check players' accounts themselves.
+        $changed = [];
+        foreach(array_keys($usedIds) as $id){
+            $id = (string) $id;
+            $properties = self::parseServerPropertiesFile($id);
+            if(is_array($properties) && ($properties['server-ip'] ?? "") !== "127.0.0.1"){
+                if(self::editServerPropertiesFile($id, ['server-ip' => '127.0.0.1'])){
+                    $changed[] = $id;
+                }
+            }
+        }
+
+        return ['success' => true, 'error' => "", 'serverIpChanged' => $changed];
+    }
+    /**
+     * Repairs a velocity.toml whose [forced-hosts] were saved as nested tables by toml 1.0.0, which wrote "lobby.example.com" = [...] without its quotes
+     * (Velocity then won't start: "Invalid value of type class ...SynchronizedConfig in forced hosts!").
+     *
+     * @return array|null The hostnames that were repaired, [] if nothing needed repairing, null if it couldn't be read or saved.
+     */
+    public static function repairVelocityToml(string $proxyId):?array{
+        $file = self::proxyFile($proxyId, "velocity.toml");
+        if(!is_string($file) || !is_file($file)){
+            return [];
+        }
+        $text = @file_get_contents($file);
+        $config = is_string($text) ? toml::parse($text) : false;
+        if(!is_array($config)){
+            return null;
+        }
+        $hosts = $config['forced-hosts'] ?? [];
+        if(!is_array($hosts)){
+            return [];
+        }
+
+        $flat = [];
+        $repaired = [];
+        $walk = function(array $table, string $prefix) use (&$walk, &$flat, &$repaired):void{
+            foreach($table as $name => $value){
+                $hostname = $prefix === "" ? (string) $name : $prefix . "." . $name;
+                if(is_array($value) && $value !== [] && !array_is_list($value)){
+                    $walk($value, $hostname);
+                }
+                else{
+                    $flat[$hostname] = array_values(array_filter((array) $value, 'is_string'));
+                    if($prefix !== ""){
+                        $repaired[] = $hostname;
+                    }
+                }
+            }
+        };
+        $walk($hosts, "");
+        if($repaired === []){
+            return [];
+        }
+
+        $lines = ["# Configure your forced hosts here."];
+        foreach($flat as $hostname => $list){
+            $lines[] = self::tomlString($hostname) . " = " . self::tomlArray($list);
+        }
+        $newText = self::replaceTomlSection($text, "forced-hosts", $lines);
+        if(!is_array(toml::parse($newText)) || !self::writeFileSafely($file, $newText)){
+            return null;
+        }
+        return $repaired;
+    }
+    /**
+     * Replaces the contents of a [section] of a TOML file's text, keeping everything else, including comments that belong to the next section.
+     */
+    private static function replaceTomlSection(string $text, string $section, array $bodyLines):string{
+        $eol = str_contains($text, "\r\n") ? "\r\n" : "\n";
+        $lines = preg_split('/\r?\n/', $text);
+        $start = null;
+        $end = count($lines);
+        foreach($lines as $i => $line){
+            $trimmed = trim($line);
+            if($start === null){
+                if($trimmed === "[" . $section . "]"){
+                    $start = $i;
+                }
+            }
+            elseif(preg_match('/^\[[^\[]/', $trimmed) === 1){
+                $end = $i;
+                break;
+            }
+        }
+
+        $block = array_merge(["[" . $section . "]"], $bodyLines, [""]);
+        if($start === null){
+            return rtrim($text) . $eol . $eol . implode($eol, $block) . $eol;
+        }
+
+        // Comments just before the next section describe that section.
+        while($end > $start + 1 && $end < count($lines) && (trim($lines[$end - 1]) === "" || str_starts_with(trim($lines[$end - 1]), "#"))){
+            $end--;
+        }
+        // Exactly one blank line between this section and what follows, however many times it is rewritten.
+        $after = array_slice($lines, $end);
+        while($after !== [] && trim($after[0]) === ""){
+            array_shift($after);
+        }
+        return implode($eol, array_merge(array_slice($lines, 0, $start), $block, $after));
+    }
+    private static function tomlString(string $value):string{
+        return '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $value) . '"';
+    }
+    private static function tomlKey(string $key):string{
+        return preg_match('/^[A-Za-z0-9_-]+$/', $key) === 1 ? $key : self::tomlString($key);
+    }
+    private static function tomlArray(array $values):string{
+        return "[" . implode(", ", array_map(fn($v) => self::tomlString((string) $v), $values)) . "]";
+    }
+    /**
+     * Writes a file by writing a new one next to it and renaming it over, so it is never left half written.
+     */
+    private static function writeFileSafely(string $file, string $contents):bool{
+        $temp = $file . ".mcservers-new";
+        if(@file_put_contents($temp, $contents) !== strlen($contents)){
+            @unlink($temp);
+            return false;
+        }
+        if(!@rename($temp, $file)){
+            // Windows can refuse to rename over a file something has open, writing it directly is the next best thing.
+            $written = @file_put_contents($file, $contents) === strlen($contents);
+            @unlink($temp);
+            return $written;
+        }
+        return true;
+    }
+    /**
+     * The proxy's modern forwarding secret, which servers behind it need too, or null if it hasn't got one.
+     */
+    private static function proxySecret(string $proxyId):?string{
+        $file = self::proxyFile($proxyId, "velocity.toml");
+        $config = is_string($file) && is_file($file) ? toml::parseFile($file) : null;
+        $secretFile = is_array($config) && is_string($config['forwarding-secret-file'] ?? null) ? $config['forwarding-secret-file'] : "forwarding.secret";
+        if($secretFile === "" || str_contains($secretFile, "..")){
+            return null;
+        }
+        $secret = @file_get_contents(self::proxyFile($proxyId, $secretFile));
+        return (is_string($secret) && trim($secret) !== "") ? trim($secret) : null;
+    }
+    /**
+     * Checks a Velocity proxy and the servers its routes use are set up to work together.
+     *
+     * @param string $proxyId The proxy's server id.
+     * @param array $startSettings Server id => proxyRelevantSettings() from when it started, for servers that are running, to spot changes that need a restart.
+     * @return array|false False if it isn't a proxy, otherwise ['proxy' => checks, 'servers' => [id => ['name', 'type', 'checks']]].
+     *                     Each check is ['ok' => bool, 'level' => "error" or "warning", 'text' => ..., 'fix' => fix name or null].
+     */
+    public static function proxyChecks(string $proxyId, array $startSettings=[]):array|false{
+        if(!self::validateId($proxyId, false) || !self::isProxy($proxyId)){
+            return false;
+        }
+        $check = fn(bool $ok, string $level, string $text, ?string $fix=null) => ['ok' => $ok, 'level' => $level, 'text' => $text, 'fix' => $ok ? null : $fix];
+
+        $routes = self::proxyRoutes($proxyId);
+        if($routes === false){
+            return ['proxy' => [$check(false, "error", "velocity.toml couldn't be read, start the proxy once to make it")], 'servers' => []];
+        }
+        $config = toml::parseFile(self::proxyFile($proxyId, "velocity.toml"));
+        $secret = self::proxySecret($proxyId);
+        $proxyPort = self::serverPort($proxyId);
+
+        $proxyChecks = [
+            $check(($config['player-info-forwarding-mode'] ?? "") === "modern", "error", "Player info forwarding is modern, which tells servers who each player is securely", "proxyForwardingMode"),
+            $check($secret !== null, "error", "The proxy has a forwarding secret", "proxySecret"),
+            $check(($config['online-mode'] ?? false) === true, "warning", "The proxy checks players' accounts (online-mode), as the servers behind it don't", "proxyOnlineMode"),
+        ];
+
+        // A route where every server has a whitelist turns away players who aren't on any of them, rather than sending them somewhere open.
+        $whitelisted = function(string $name) use ($routes):bool{
+            $serverId = $routes['serverIds'][$name] ?? null;
+            $whitelist = $serverId === null ? false : self::whitelistInfo((string) $serverId);
+            return is_array($whitelist) && $whitelist['enabled'] === true;
+        };
+        $lists = [];
+        foreach($routes['routes'] as $route){
+            $lists[$route['hostname']] = $route['servers'];
+        }
+        if($routes['try'] !== []){
+            $lists["The default servers"] = $routes['try'];
+        }
+        foreach($lists as $what => $list){
+            if($list !== [] && count(array_filter($list, $whitelisted)) === count($list)){
+                $proxyChecks[] = $check(false, "info", $what . ": every server in the list has its whitelist on, so players who aren't on any of them are turned away. To send them somewhere else, add a server without a whitelist to the end of the list");
+            }
+        }
+
+        // Every server a route or the default uses, plus mcservers servers the proxy knows about.
+        $ids = [];
+        foreach($routes['serverIds'] as $name => $id){
+            if($id !== null){
+                $ids[$id] = $name;
+            }
+        }
+
+        $servers = [];
+        foreach($ids as $id => $name){
+            $id = (string) $id;
+            $info = self::serverInfo($id);
+            $type = (string) ($info['version']['type'] ?? "unknown");
+            $mcVersion = (string) ($info['version']['version'] ?? "");
+            $dir = self::serverDir($id);
+            $checks = [];
+
+            $port = self::serverPort($id);
+            $checks[] = $check($routes['servers'][$name] === "127.0.0.1:" . $port || $routes['servers'][$name] === "localhost:" . $port, "error", "The proxy has the right port for it (" . $port . ")", "proxyAddresses");
+            $checks[] = $check($port !== $proxyPort, "error", "It doesn't use the same port as the proxy");
+
+            if(($info['spec']['hasPropertiesFile'] ?? false) === true){
+                $properties = self::parseServerPropertiesFile($id);
+                if(!is_array($properties)){
+                    $checks[] = $check(false, "warning", "server.properties couldn't be read, start the server once to make it");
+                }
+                else{
+                    $checks[] = $check(($properties['online-mode'] ?? "") === "false", "error", "online-mode is off, the proxy checks players' accounts instead", "onlineMode");
+                    $checks[] = $check(($properties['server-ip'] ?? "") === "127.0.0.1", "warning", "Players can only join through the proxy (server-ip=127.0.0.1)", "serverIp");
+                }
+            }
+
+            if($type === "vanilla"){
+                $checks[] = $check(false, "error", "Vanilla servers can't be told who players are by the proxy, so everyone would join with an offline account. Use Paper, Purpur, NeoForge or Forge instead");
+            }
+            elseif($type === "forge" || $type === "neoforge"){
+                if($type === "forge" && version_compare($mcVersion, "1.13", "<")){
+                    $checks[] = $check(false, "error", "Forge for Minecraft before 1.13 can't use modern forwarding");
+                }
+                else{
+                    $pcf = is_string($dir) ? (glob(self::joinPath($dir, "mods", "*")) ?: []) : [];
+                    $hasPcf = (bool) array_filter($pcf, fn($f) => preg_match('/proxy[-_ ]?compatible[-_ ]?forge/i', basename($f)) === 1 && str_ends_with(strtolower($f), ".jar"));
+                    $checks[] = $check($hasPcf, "error", "Proxy Compatible Forge is installed, which lets " . ($type === "neoforge" ? "NeoForge" : "Forge") . " accept players from Velocity", "installPcf");
+
+                    $pcfConfig = is_string($dir) ? self::joinPath($dir, "config", "proxy-compatible-forge.toml") : "";
+                    $pcf = is_file($pcfConfig) ? toml::parseFile($pcfConfig) : null;
+                    $pcfOk = is_array($pcf) && ($pcf['forwarding']['enabled'] ?? false) === true && strtoupper((string) ($pcf['forwarding']['mode'] ?? "")) === "MODERN";
+                    $checks[] = $check($pcfOk, "error", "Proxy Compatible Forge is set to modern forwarding", "pcfConfig");
+                    $checks[] = $check($secret !== null && is_array($pcf) && (string) ($pcf['forwarding']['secret'] ?? "") === $secret, "error", "Proxy Compatible Forge has the proxy's forwarding secret", "pcfConfig");
+                }
+            }
+            elseif($type === "paper" || $type === "purpur"){
+                $paperFile = is_string($dir) ? self::joinPath($dir, "config", "paper-global.yml") : "";
+                $paper = is_file($paperFile) ? yaml::parseFile($paperFile) : null;
+                if(!is_array($paper)){
+                    $checks[] = $check(false, "warning", "config/paper-global.yml couldn't be read, start the server once to make it");
+                }
+                else{
+                    $velocity = $paper['proxies']['velocity'] ?? [];
+                    $checks[] = $check(($velocity['enabled'] ?? false) === true && ($velocity['online-mode'] ?? false) === true, "error", "Velocity support is on in paper-global.yml", "paperVelocity");
+                    $checks[] = $check($secret !== null && (string) ($velocity['secret'] ?? "") === $secret, "error", "paper-global.yml has the proxy's forwarding secret", "paperVelocity");
+                }
+            }
+            else{
+                $checks[] = $check(false, "warning", "mcservers can't check " . $type . " servers, make sure it can accept Velocity's modern forwarding");
+            }
+
+            // Settings changed since a running server started, so it needs a restart to use them.
+            if(is_array($startSettings[$id] ?? null)){
+                $changed = self::proxyRelevantSettings($id) != $startSettings[$id];
+                $checks[] = $check(!$changed, "warning", $changed ? "Its settings changed since it started, restart it to use them" : "It's running with its current settings", "restart");
+            }
+
+            $servers[$id] = ['name' => (string) ($info['name'] ?? $id), 'proxyName' => $name, 'type' => $type, 'checks' => $checks];
+        }
+
+        return ['proxy' => $proxyChecks, 'servers' => $servers];
+    }
+    /**
+     * The settings that matter for running behind a proxy, to tell whether they changed since a server started.
+     */
+    private static function proxyRelevantSettings(string $id):array{
+        $settings = [];
+        $properties = self::parseServerPropertiesFile($id);
+        if(is_array($properties)){
+            foreach(['online-mode', 'server-ip', 'server-port'] as $key){
+                $settings['properties'][$key] = (string) ($properties[$key] ?? "");
+            }
+        }
+        $dir = self::serverDir($id);
+        if(is_string($dir)){
+            $pcfFile = self::joinPath($dir, "config", "proxy-compatible-forge.toml");
+            $pcf = is_file($pcfFile) ? toml::parseFile($pcfFile) : null;
+            if(is_array($pcf)){
+                $settings['pcf'] = [$pcf['forwarding']['enabled'] ?? null, $pcf['forwarding']['mode'] ?? null, $pcf['forwarding']['secret'] ?? null];
+            }
+            $paperFile = self::joinPath($dir, "config", "paper-global.yml");
+            $paper = is_file($paperFile) ? yaml::parseFile($paperFile) : null;
+            if(is_array($paper)){
+                $settings['paper'] = $paper['proxies']['velocity'] ?? null;
+            }
+            $mods = array_map('basename', glob(self::joinPath($dir, "mods", "*.jar")) ?: []);
+            sort($mods);
+            $settings['mods'] = $mods;
+        }
+        return $settings;
+    }
+    /**
+     * Fixes something proxyChecks() found.
+     *
+     * @param string $proxyId The proxy's server id.
+     * @param string $fix The check's fix name.
+     * @param string|null $serverId The server behind the proxy it is for, null for the proxy's own.
+     * @return array ['success' => bool, 'error' => string, 'restart' => the id of the server that needs restarting for it, or null].
+     */
+    public static function proxyFix(string $proxyId, string $fix, ?string $serverId=null):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'restart' => null];
+        $done = fn(?string $restart) => ['success' => true, 'error' => "", 'restart' => $restart];
+
+        $routes = self::proxyRoutes($proxyId);
+        if($routes === false){
+            return $fail("velocity.toml couldn't be read, start the proxy once to make it");
+        }
+        if($serverId !== null && !in_array($serverId, $routes['serverIds'], true)){
+            return $fail("Server " . $serverId . " isn't behind this proxy");
+        }
+        $velocityFile = self::proxyFile($proxyId, "velocity.toml");
+
+        switch($fix){
+            case "proxyForwardingMode":
+            case "proxyOnlineMode":
+                $setting = $fix === "proxyForwardingMode" ? 'player-info-forwarding-mode = "modern"' : 'online-mode = true';
+                $key = $fix === "proxyForwardingMode" ? "player-info-forwarding-mode" : "online-mode";
+                $text = (string) @file_get_contents($velocityFile);
+                $new = preg_replace('/^' . preg_quote($key, '/') . '\s*=.*$/m', $setting, $text, 1, $count);
+                if(!$count){
+                    $new = preg_replace('/^(\s*\[)/m', $setting . "\n$1", $text, 1);
+                }
+                if(!is_string($new) || !is_array(toml::parse($new)) || !self::writeFileSafely($velocityFile, $new)){
+                    return $fail("Failed to change velocity.toml");
+                }
+                return $done($proxyId);
+
+            case "proxySecret":
+                $config = toml::parseFile($velocityFile);
+                $secretFile = is_string($config['forwarding-secret-file'] ?? null) && $config['forwarding-secret-file'] !== "" ? $config['forwarding-secret-file'] : "forwarding.secret";
+                if(str_contains($secretFile, "..") || self::proxySecret($proxyId) !== null){
+                    return $fail("The proxy already has a forwarding secret");
+                }
+                if(!self::writeFileSafely(self::proxyFile($proxyId, $secretFile), self::randomStuff(24))){
+                    return $fail("Failed to save the forwarding secret");
+                }
+                return $done($proxyId);
+
+            case "proxyAddresses":
+                // Saving the routes again writes each server's current port.
+                $ref = fn(string $name) => $routes['serverIds'][$name] ?? $name;
+                $current = [];
+                foreach($routes['routes'] as $route){
+                    $current[] = ['hostname' => $route['hostname'], 'servers' => array_map($ref, $route['servers'])];
+                }
+                $result = self::setProxyRoutes($proxyId, $current, array_map($ref, $routes['try']), array_keys($routes['servers']));
+                return $result['success'] ? $done(null) : $fail($result['error']);
+        }
+
+        if($serverId === null){
+            return $fail("Unknown fix " . $fix);
+        }
+        $dir = self::serverDir($serverId);
+        $info = self::serverInfo($serverId);
+        if(!is_string($dir) || !is_array($info)){
+            return $fail("Server " . $serverId . " couldn't be read");
+        }
+
+        switch($fix){
+            case "onlineMode":
+            case "serverIp":
+                $edit = $fix === "onlineMode" ? ['online-mode' => 'false'] : ['server-ip' => '127.0.0.1'];
+                return self::editServerPropertiesFile($serverId, $edit) ? $done($serverId) : $fail("Failed to change server.properties");
+
+            case "installPcf":
+                $loader = $info['version']['type'] === "neoforge" ? "neoforge" : "forge";
+                $versions = modrinth_api::listProjectVersions("proxy-compatible-forge", (string) $info['version']['version'], $loader);
+                if(!is_array($versions) || $versions === []){
+                    return $fail("No version of Proxy Compatible Forge was found on Modrinth for " . ucfirst($loader) . " " . $info['version']['version']);
+                }
+                $releases = array_values(array_filter($versions, fn($v) => ($v['version_type'] ?? "") === "release"));
+                $version = $releases[0] ?? $versions[0];
+                $result = self::addModrinthContentToServer($serverId, "proxy-compatible-forge", (string) $version['id'], "mod");
+                if(!str_starts_with($result, "Success")){
+                    return $fail("Installing Proxy Compatible Forge failed: " . trim($result));
+                }
+                // Its settings are written now, so it has the secret from its first start.
+                $config = self::writePcfConfig($proxyId, $dir);
+                return $config === "" ? $done($serverId) : $fail("Proxy Compatible Forge was installed, but " . $config);
+
+            case "pcfConfig":
+                $config = self::writePcfConfig($proxyId, $dir);
+                return $config === "" ? $done($serverId) : $fail($config);
+
+            case "paperVelocity":
+                $secret = self::proxySecret($proxyId);
+                if($secret === null){
+                    return $fail("The proxy has no forwarding secret yet, fix that first");
+                }
+                $paperFile = self::joinPath($dir, "config", "paper-global.yml");
+                $paper = yaml::parseFile($paperFile);
+                if(!is_array($paper)){
+                    return $fail("config/paper-global.yml couldn't be read, start the server once to make it");
+                }
+                $paper['proxies']['velocity']['enabled'] = true;
+                $paper['proxies']['velocity']['online-mode'] = true;
+                $paper['proxies']['velocity']['secret'] = $secret;
+                $yaml = yaml::dump($paper);
+                if(!is_string($yaml) || !self::writeFileSafely($paperFile, $yaml)){
+                    return $fail("Failed to save paper-global.yml");
+                }
+                return $done($serverId);
+
+            case "restart":
+                return $done($serverId);
+        }
+
+        return $fail("Unknown fix " . $fix);
+    }
+    /**
+     * Sets Proxy Compatible Forge to modern forwarding with the proxy's secret, keeping its other settings.
+     *
+     * @return string "" on success, otherwise what went wrong.
+     */
+    private static function writePcfConfig(string $proxyId, string $serverDir):string{
+        $secret = self::proxySecret($proxyId);
+        if($secret === null){
+            return "the proxy has no forwarding secret yet, fix that first";
+        }
+        $file = self::joinPath($serverDir, "config", "proxy-compatible-forge.toml");
+        $values = ['enabled' => 'true', 'mode' => '"MODERN"', 'secret' => self::tomlString($secret)];
+
+        $text = is_file($file) ? (string) @file_get_contents($file) : "";
+        if(!str_contains($text, "[forwarding]")){
+            // Proxy Compatible Forge adds the rest of its settings when the server starts.
+            $text = "#Config version, DO NOT CHANGE THIS\nversion = 2.0\n\n[forwarding]\n";
+        }
+        $lines = preg_split('/\r?\n/', $text);
+        $inForwarding = false;
+        $set = [];
+        $insertAt = null;
+        foreach($lines as $i => $line){
+            $trimmed = trim($line);
+            if(preg_match('/^\[[^\]]+\]$/', $trimmed) === 1){
+                if($inForwarding && $insertAt === null){
+                    $insertAt = $i;
+                }
+                $inForwarding = $trimmed === "[forwarding]";
+                continue;
+            }
+            if($inForwarding && preg_match('/^(\s*)(enabled|mode|secret)\s*=/', $line, $m) === 1){
+                $lines[$i] = $m[1] . $m[2] . " = " . $values[$m[2]];
+                $set[$m[2]] = true;
+            }
+        }
+        $missing = [];
+        foreach($values as $key => $value){
+            if(!isset($set[$key])){
+                $missing[] = "\t" . $key . " = " . $value;
+            }
+        }
+        if($missing !== []){
+            if($insertAt === null){
+                // [forwarding] is the last section.
+                while($lines !== [] && trim(end($lines)) === ""){
+                    array_pop($lines);
+                }
+                $lines = array_merge($lines, $missing, [""]);
+            }
+            else{
+                array_splice($lines, $insertAt, 0, $missing);
+            }
+        }
+
+        $new = implode(str_contains($text, "\r\n") ? "\r\n" : "\n", $lines);
+        if(!is_array(toml::parse($new))){
+            return "the new proxy-compatible-forge.toml couldn't be read back, it wasn't changed";
+        }
+        if(!files::ensureFolder(dirname($file)) || !self::writeFileSafely($file, $new)){
+            return "proxy-compatible-forge.toml couldn't be saved";
+        }
+        return "";
+    }
+
     //Backups
     /**
      * The automatic backup settings a server gets when its mcserversInfo.json doesn't say otherwise.
      * - enabled: whether the server is backed up automatically.
      * - time: the time of day, 24 hour "HH:MM" in this computer's time zone.
+     * - days: the days of the week it is backed up on, "mon" to "sun".
      * - keep: how many automatic backups to keep: the newest of each of the last daily days, then the newest of each of the weekly
      *   weeks (Monday to Sunday) before those, then of the monthly months before those, see autoBackupsToKeep(). Backups made by hand are never deleted.
      * - maxSizeGB: the most space the server's automatic backups may use together, the oldest are deleted to stay under it, 0 for no limit.
@@ -2884,6 +4110,7 @@ class mcservers{
         return [
             "enabled" => true,
             "time" => "04:00",
+            "days" => self::BACKUP_DAYS,
             "keep" => [
                 "daily" => 3,
                 "weekly" => 1,
@@ -2901,7 +4128,12 @@ class mcservers{
         $settings = self::autoBackupDefaults();
         if(isset($serverInfo['autoBackup']) && is_array($serverInfo['autoBackup'])){
             $settings = array_replace_recursive($settings, $serverInfo['autoBackup']);
+            // A list replaces the default list rather than being merged into it item by item.
+            if(is_array($serverInfo['autoBackup']['days'] ?? null)){
+                $settings['days'] = $serverInfo['autoBackup']['days'];
+            }
         }
+        $settings['days'] = array_values(array_intersect(self::BACKUP_DAYS, array_map(fn($day) => strtolower((string) $day), (array) $settings['days'])));
         return $settings;
     }
     /**
@@ -2924,18 +4156,33 @@ class mcservers{
         return $time === false ? null : $time;
     }
     /**
-     * The most recent time a daily backup at a time of day was due, or null if the time isn't "HH:MM".
+     * The most recent time a backup at a time of day, on the given days of the week, was due.
+     * Null if the time isn't "HH:MM" or there are no days.
      */
-    private static function lastAutoBackupSlot(string $timeOfDay, ?int $now=null):?int{
+    private static function lastAutoBackupSlot(string $timeOfDay, ?array $days=null, ?int $now=null):?int{
+        return self::autoBackupSlot($timeOfDay, $days ?? self::BACKUP_DAYS, $now ?? time(), -1);
+    }
+    /**
+     * The next time a backup at a time of day, on the given days of the week, is due. Null as for lastAutoBackupSlot().
+     */
+    private static function nextAutoBackupSlot(string $timeOfDay, ?array $days=null, ?int $now=null):?int{
+        return self::autoBackupSlot($timeOfDay, $days ?? self::BACKUP_DAYS, $now ?? time(), 1);
+    }
+    private static function autoBackupSlot(string $timeOfDay, array $days, int $now, int $direction):?int{
         if(preg_match('/^(\d{1,2}):(\d{2})$/', trim($timeOfDay), $m) !== 1 || (int) $m[1] > 23 || (int) $m[2] > 59){
             return null;
         }
-        $now = $now ?? time();
-        $slot = mktime((int) $m[1], (int) $m[2], 0, (int) date("n", $now), (int) date("j", $now), (int) date("Y", $now));
-        if($slot > $now){
-            $slot = mktime((int) $m[1], (int) $m[2], 0, (int) date("n", $now), (int) date("j", $now) - 1, (int) date("Y", $now));
+        for($offset = 0; $offset <= 7; $offset++){
+            $day = (int) date("j", $now) + $offset * $direction;
+            $slot = mktime((int) $m[1], (int) $m[2], 0, (int) date("n", $now), $day, (int) date("Y", $now));
+            if($slot === false || ($direction < 0 ? $slot > $now : $slot <= $now)){
+                continue;
+            }
+            if(in_array(strtolower(date("D", $slot)), $days, true)){
+                return $slot;
+            }
         }
-        return $slot;
+        return null;
     }
     /**
      * Picks which automatic backups to keep: the newest backup of each of the last few days, then the newest of each of the
@@ -2979,6 +4226,173 @@ class mcservers{
         return array_map('strval', array_keys($kept));
     }
     /**
+     * Which automatic backups the keep and maxSizeGB settings keep.
+     *
+     * @param array $backups Backup name => unix time it was made.
+     * @param array $sizes Backup name => size in bytes.
+     * @return array The names of the backups to keep.
+     */
+    private static function autoBackupsKept(array $backups, array $sizes, array $settings):array{
+        $keep = self::autoBackupsToKeep($backups, is_array($settings['keep'] ?? null) ? $settings['keep'] : []);
+
+        // Over the size limit, the oldest kept backups go too, but never the newest.
+        $limit = is_numeric($settings['maxSizeGB'] ?? null) ? (float) $settings['maxSizeGB'] * 1024 ** 3 : 0;
+        if($limit > 0){
+            usort($keep, fn($a, $b) => $backups[$a] <=> $backups[$b]);
+            $total = array_sum(array_map(fn($name) => $sizes[$name], $keep));
+            while($total > $limit && count($keep) > 1){
+                $total -= $sizes[array_shift($keep)];
+            }
+        }
+        return $keep;
+    }
+    /**
+     * A server's backups, newest first.
+     *
+     * @return array|false A list of ['name', 'time' (unix time), 'size' (bytes), 'auto' (made automatically, so it can be deleted by the keep settings)], or false for an invalid id.
+     */
+    public static function listBackups(string $id):array|false{
+        $backupsPath = self::settingPath("backupsPath");
+        if(!self::validateId($id, false) || !is_string($backupsPath)){
+            return false;
+        }
+        $list = [];
+        foreach(glob(self::joinPath($backupsPath, $id, "*.rar")) ?: [] as $file){
+            $name = basename($file, ".rar");
+            $autoTime = self::autoBackupTime($name);
+            $list[] = ['name' => $name, 'time' => $autoTime ?? (int) @filemtime($file), 'size' => (int) @filesize($file), 'auto' => $autoTime !== null];
+        }
+        usort($list, fn($a, $b) => $b['time'] <=> $a['time']);
+        return $list;
+    }
+    /**
+     * A server's automatic backup settings and backups, for showing them.
+     *
+     * @return array|false ['settings' (with defaults filled in), 'next' (unix time of the next automatic backup, or null when they are off), 'nextText' (it as text),
+     *                     'timeZone' (this computer's, which backup times are in), 'backups' (listBackups() with 'date' as text, automatic ones with
+     *                     'kept': false if the current settings delete it after the next automatic backup)], or false.
+     */
+    public static function backupOverview(string $id):array|false{
+        $info = self::validateId($id, false) ? self::serverInfo($id) : false;
+        $backups = is_array($info) ? self::listBackups($id) : false;
+        if(!is_array($info) || !is_array($backups)){
+            return false;
+        }
+        $settings = self::autoBackupSettings($info);
+
+        $times = [];
+        $sizes = [];
+        foreach($backups as $backup){
+            if($backup['auto']){
+                $times[$backup['name']] = $backup['time'];
+                $sizes[$backup['name']] = $backup['size'];
+            }
+        }
+        $kept = self::autoBackupsKept($times, $sizes, $settings);
+        foreach($backups as $i => $backup){
+            if($backup['auto']){
+                $backups[$i]['kept'] = in_array($backup['name'], $kept, true);
+            }
+            $backups[$i]['date'] = date("D j M Y, H:i", $backup['time']);
+        }
+
+        $next = $settings['enabled'] && $settings['days'] !== [] ? self::nextAutoBackupSlot((string) $settings['time'], $settings['days']) : null;
+        return [
+            'settings' => $settings,
+            'next' => $next,
+            'nextText' => $next === null ? null : date("D j M Y, H:i", $next),
+            'timeZone' => date_default_timezone_get(),
+            'backups' => $backups
+        ];
+    }
+    /**
+     * Changes a server's automatic backup settings in its mcserversInfo.json, see autoBackupDefaults() for what they are.
+     * Changing the time or days never starts a backup straight away: the first one is at the next new backup time.
+     *
+     * @param string $id The server's id.
+     * @param array $changes The settings to change, any not given stay as they are.
+     * @return array ['success' => bool, 'error' => string].
+     */
+    public static function setAutoBackupSettings(string $id, array $changes):array{
+        $info = self::validateId($id, false) ? self::serverInfo($id) : false;
+        if(!is_array($info)){
+            return ['success' => false, 'error' => "Server " . $id . " doesn't exist"];
+        }
+        $old = self::autoBackupSettings($info);
+        $new = $old;
+
+        if(array_key_exists('enabled', $changes)){
+            if(!is_bool($changes['enabled'])){
+                return ['success' => false, 'error' => "enabled must be true or false"];
+            }
+            $new['enabled'] = $changes['enabled'];
+        }
+        if(array_key_exists('time', $changes)){
+            if(!is_string($changes['time']) || self::lastAutoBackupSlot($changes['time']) === null){
+                return ['success' => false, 'error' => "The time must be a 24 hour time like 04:00"];
+            }
+            [$hours, $minutes] = explode(":", trim($changes['time']));
+            $new['time'] = str_pad($hours, 2, "0", STR_PAD_LEFT) . ":" . $minutes;
+        }
+        if(array_key_exists('days', $changes)){
+            $days = is_array($changes['days']) ? array_map(fn($day) => strtolower((string) $day), $changes['days']) : null;
+            if($days === null || array_diff($days, self::BACKUP_DAYS) !== [] || $days === []){
+                return ['success' => false, 'error' => "Pick at least one day of the week (mon to sun)"];
+            }
+            $new['days'] = array_values(array_intersect(self::BACKUP_DAYS, $days));
+        }
+        if(array_key_exists('keep', $changes)){
+            if(!is_array($changes['keep'])){
+                return ['success' => false, 'error' => "keep must have daily, weekly and monthly"];
+            }
+            foreach(['daily', 'weekly', 'monthly'] as $tier){
+                if(array_key_exists($tier, $changes['keep'])){
+                    $count = $changes['keep'][$tier];
+                    if(!is_int($count) || $count < 0 || $count > 1000){
+                        return ['success' => false, 'error' => "The number of " . $tier . " backups to keep must be a whole number from 0 to 1000"];
+                    }
+                    $new['keep'][$tier] = $count;
+                }
+            }
+            if($new['keep']['daily'] + $new['keep']['weekly'] + $new['keep']['monthly'] === 0){
+                return ['success' => false, 'error' => "Keep at least one automatic backup (the newest is always kept anyway)"];
+            }
+        }
+        if(array_key_exists('maxSizeGB', $changes)){
+            if(!is_int($changes['maxSizeGB']) && !is_float($changes['maxSizeGB']) || $changes['maxSizeGB'] < 0){
+                return ['success' => false, 'error' => "The size limit must be a number of GB, 0 for no limit"];
+            }
+            $new['maxSizeGB'] = $changes['maxSizeGB'] == (int) $changes['maxSizeGB'] ? (int) $changes['maxSizeGB'] : (float) $changes['maxSizeGB'];
+        }
+        if(array_key_exists('skipIfUnused', $changes)){
+            if(!is_bool($changes['skipIfUnused'])){
+                return ['success' => false, 'error' => "skipIfUnused must be true or false"];
+            }
+            $new['skipIfUnused'] = $changes['skipIfUnused'];
+        }
+        if(array_key_exists('warnPlayersMinutes', $changes)){
+            $minutes = $changes['warnPlayersMinutes'];
+            if(!is_int($minutes) && !is_float($minutes) || $minutes < 0 || $minutes > 120){
+                return ['success' => false, 'error' => "The warning must be from 0 to 120 minutes"];
+            }
+            $new['warnPlayersMinutes'] = $minutes == (int) $minutes ? (int) $minutes : (float) $minutes;
+        }
+
+        $info['autoBackup'] = $new;
+        if(!self::setServerInfo($id, $info)){
+            return ['success' => false, 'error' => "Failed to save mcserversInfo.json"];
+        }
+
+        // A new time that has already passed today would otherwise count as a missed backup and start one now.
+        if($new['enabled'] && ($new['time'] !== $old['time'] || $new['days'] !== $old['days'] || !$old['enabled'])){
+            $slot = self::lastAutoBackupSlot($new['time'], $new['days']);
+            if($slot !== null){
+                self::setAutoBackupState($id, "lastSlot", $slot);
+            }
+        }
+        return ['success' => true, 'error' => ""];
+    }
+    /**
      * Deletes a server's automatic backups that its keep and maxSizeGB settings don't keep. Backups made by hand are never deleted.
      */
     private static function pruneAutoBackups(string $id, array $settings):void{
@@ -2999,17 +4413,7 @@ class mcservers{
             }
         }
 
-        $keep = self::autoBackupsToKeep($backups, is_array($settings['keep'] ?? null) ? $settings['keep'] : []);
-
-        // Over the size limit, the oldest kept backups go too, but never the newest.
-        $limit = is_numeric($settings['maxSizeGB'] ?? null) ? (float) $settings['maxSizeGB'] * 1024 ** 3 : 0;
-        if($limit > 0){
-            usort($keep, fn($a, $b) => $backups[$a] <=> $backups[$b]);
-            $total = array_sum(array_map(fn($name) => $sizes[$name], $keep));
-            while($total > $limit && count($keep) > 1){
-                $total -= $sizes[array_shift($keep)];
-            }
-        }
+        $keep = self::autoBackupsKept($backups, $sizes, $settings);
 
         foreach(array_keys($backups) as $name){
             $name = (string) $name;
@@ -3077,7 +4481,10 @@ class mcservers{
                 continue;
             }
 
-            $slot = self::lastAutoBackupSlot((string) $settings['time']);
+            if($settings['days'] === []){
+                continue;
+            }
+            $slot = self::lastAutoBackupSlot((string) $settings['time'], $settings['days']);
             if($slot === null){
                 if(!isset(self::$invalidBackupTimeWarned[$id])){
                     self::$invalidBackupTimeWarned[$id] = true;
@@ -3123,8 +4530,9 @@ class mcservers{
      * @param integer $delaySeconds How long until the server is stopped and backed up.
      * @param string $message A message to players instead of the first standard warning, "" for the standard one.
      */
-    private static function newBackupJob(string $name, bool $auto, int $delaySeconds, string $message=""):array{
+    private static function newBackupJob(string $name, bool $auto, int $delaySeconds, string $message="", string $kind="backup"):array{
         return [
+            'kind' => $kind,         // backup, or restart (stop and start again, without a backup)
             'name' => $name,
             'auto' => $auto,
             'message' => $message,
@@ -3142,7 +4550,7 @@ class mcservers{
      */
     private static function busyBackupJob():?string{
         foreach(self::$backupJobs as $id => $job){
-            if($job['phase'] === "stopping" || $job['phase'] === "backup"){
+            if(($job['kind'] ?? "backup") === "backup" && ($job['phase'] === "stopping" || $job['phase'] === "backup")){
                 return (string) $id;
             }
         }
@@ -3158,6 +4566,7 @@ class mcservers{
         $job = self::$backupJobs[$id];
         $busy = self::busyBackupJob();
         return [
+            'kind' => $job['kind'] ?? "backup",
             'name' => $job['name'],
             'auto' => $job['auto'],
             'phase' => $job['phase'],
@@ -3200,12 +4609,12 @@ class mcservers{
         }
 
         if($job['phase'] === "queued"){
-            $busy = self::busyBackupJob();
+            $busy = ($job['kind'] ?? "backup") === "backup" ? self::busyBackupJob() : null;
             if($busy !== null && $busy !== $id){
                 if(!$job['waitNoted']){
                     $job['waitNoted'] = true;
                     self::manager_note($id, 1, "Waiting for the backup of server " . $busy . " to finish");
-                    if($state === "online" && $job['warnedAt'] !== []){
+                    if($state === "online" && $job['warnedAt'] !== [] && self::canSay($id)){
                         self::manager_sendCommandToServer($id, "say The backup is waiting for another server's backup to finish");
                     }
                 }
@@ -3213,6 +4622,12 @@ class mcservers{
             }
 
             if($state === "stopped"){
+                if(($job['kind'] ?? "backup") === "restart"){
+                    // Nothing to stop, so it is just started.
+                    $job['restartAfter'] = true;
+                    self::manager_finishBackupJob($id, true, "");
+                    return;
+                }
                 self::manager_startBackupJobBackup($id);
             }
             elseif($state === "online"){
@@ -3231,6 +4646,10 @@ class mcservers{
 
         if($job['phase'] === "stopping"){
             if($state === "stopped"){
+                if(($job['kind'] ?? "backup") === "restart"){
+                    self::manager_finishBackupJob($id, true, "");
+                    return;
+                }
                 self::manager_startBackupJobBackup($id);
             }
             elseif(time() - $job['phaseSince'] > 600){
@@ -3250,20 +4669,35 @@ class mcservers{
      */
     private static function manager_sendBackupWarnings(string $id, int $left):void{
         $job = &self::$backupJobs[$id];
+        // Proxies have no "say" command, players there can't be warned without a plugin.
+        if(!self::canSay($id)){
+            $job['firstWarningLeft'] = $job['firstWarningLeft'] ?? $left;
+            return;
+        }
 
         if($job['firstWarningLeft'] === null){
             $job['firstWarningLeft'] = $left;
-            self::manager_sendCommandToServer($id, "say " . ($job['message'] !== "" ? $job['message'] : "The server is restarting for a backup in " . self::durationText(self::roundedSeconds($left))));
+            self::manager_sendCommandToServer($id, "say " . ($job['message'] !== "" ? $job['message'] : self::restartWarning($job) . self::durationText(self::roundedSeconds($left))));
             return;
         }
 
         foreach([1800, 600, 300, 60, 10] as $at){
             if($left <= $at && $at < $job['firstWarningLeft'] && !in_array($at, $job['warnedAt'], true)){
                 $job['warnedAt'][] = $at;
-                self::manager_sendCommandToServer($id, "say The server is restarting for a backup in " . self::durationText($at));
+                self::manager_sendCommandToServer($id, "say " . self::restartWarning($job) . self::durationText($at));
                 break;
             }
         }
+    }
+    /**
+     * Whether players on a server can be messaged with its "say" command, proxies have none.
+     */
+    private static function canSay(string $id):bool{
+        $info = self::serverInfo($id);
+        return !in_array($info['version']['type'] ?? "", ["velocity", "waterfall"], true);
+    }
+    private static function restartWarning(array $job):string{
+        return ($job['kind'] ?? "backup") === "restart" ? "The server is restarting in " : "The server is restarting for a backup in ";
     }
     private static function manager_startBackupJobBackup(string $id):void{
         $result = self::manager_run($id, "backup", self::$backupJobs[$id]['name']);
@@ -3285,7 +4719,10 @@ class mcservers{
             'time' => time()
         ];
 
-        if($success){
+        if(($job['kind'] ?? "backup") === "restart"){
+            // Nothing to report, starting it again below is the rest of the job.
+        }
+        elseif($success){
             self::manager_note($id, 1, "Backup " . $job['name'] . " finished");
             if($job['auto']){
                 $info = self::serverInfo($id);

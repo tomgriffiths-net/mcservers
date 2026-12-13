@@ -1,6 +1,6 @@
 {
     "id": "mcservers",
-    "version": "1.26.1",
+    "version": "1.29.0",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
@@ -60,5 +60,5 @@
         "ubuntu"
     ],
     "architectures": [],
-    "description": "Fixed backup name length limit error."
+    "description": "Added proxy and whitelist management"
 }

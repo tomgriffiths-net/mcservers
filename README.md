@@ -10,7 +10,9 @@ Servers made by older versions of mcservers have their Java worked out once when
 Backups are RAR archives of the whole server folder, saved in the backups folder as [server id]/[backup name].rar, the server's mcserversInfo.json is inside the archive.
 A running server is stopped for a backup (so the backup is complete), and started again afterwards. Backups are done one at a time.
 
-Every server is backed up automatically each day at 04:00 by default, set by autoBackup in its mcserversInfo.json (see Server Data). Players are warned 5 minutes before the server stops.
+Every server is backed up automatically each day at 04:00 by default, set by autoBackup in its mcserversInfo.json (see Server Data), or with **setAutoBackupSettings(id, changes)** (the website's Backups page uses it). The days of the week can be limited with days, e.g. ["sat", "sun"]. Players are warned 5 minutes before the server stops.
+Changing the time or days never starts a backup straight away, even if the new time has already passed today: the first is at the next new backup time.
+**backupOverview(id)** gives a server's settings, when its next automatic backup is, and its backups, saying which automatic ones the keep settings will delete. **listBackups(id)** lists a server's backups.
 A server that hasn't been started since its last backup is skipped. Automatic backups are named auto-[date]_[time], e.g. auto-2026-12-11_04-00-00, and only these are ever deleted:
 after each automatic backup, the newest one of each of the last 3 days is kept, plus the newest of the week before those, so there are 4, the oldest being 3 to 9 days old.
 A backup time missed while the server manager wasn't running is caught up once when it next runs. The manager keeps track of this in autoBackups.json in the backups folder.
@@ -22,6 +24,20 @@ For function documentation see https://www.tomgriffiths.net/php-cli/docs/package
 
 ---
 <br>
+
+# Proxies
+A Velocity server can be the single address players connect to, sending each player to a server depending on the address they used (Velocity's forced hosts), e.g. mc044.example.com to server 044.
+- **proxyRoutes(proxyId)** reads the routes from velocity.toml, **setProxyRoutes(proxyId, routes, default, keep)** sets them, only changing its [servers] and [forced-hosts] sections. Each route has a hostname and a list of servers, which Velocity tries in order: a player goes to the next one if a server isn't running or turns them away, such as with its whitelist (['hostname', 'server', 'backup'] is also accepted). The default servers (Velocity's try list) are where players with any other address go, also tried in order, and where players kicked from a server are moved to. With none, those players are turned away. Servers a route uses are given server-ip=127.0.0.1 so players can only reach them through the proxy, as they run with online-mode off.
+- **proxyChecks(proxyId)** checks the proxy and its servers work together: modern forwarding, the forwarding secret, online-mode, server-ip, ports, Proxy Compatible Forge (NeoForge, and Forge 1.13 and newer) or Paper's Velocity settings, and that vanilla servers aren't behind it. **proxyFix(proxyId, fix, serverId)** fixes what a check found, including installing Proxy Compatible Forge from Modrinth.
+- proxyChecks also points out a route where every server has its whitelist on, as players on none of them are turned away rather than sent to an open server.
+- A running proxy picks up changed routes with `velocity reload`, which the manager's proxySaveRoutes action sends. The proxy's port is read from bind in velocity.toml, so it can be any free port, such as 25565.
+
+# Whitelists
+Servers behind a proxy run with online-mode off, so their own `/whitelist add` uses a made-up offline UUID for a player who hasn't joined them yet, and that player is then turned away. mcservers adds players with their real UUID instead.
+- **lookupPlayer(nameOrUuid)** finds a player's account with Mojang's API, or in a server's usercache.json if Mojang can't be reached. Returns ['success', 'error', 'uuid', 'name', 'source'].
+- **whitelistInfo(id)** reads a server's whitelist: ['kind', 'enabled', 'enforced', 'players' => [['uuid', 'name']]]. kind is "server" (whitelist.json and server.properties) or "globalwhitelist", a Velocity proxy with the Global Whitelist plugin (plugins/global-whitelist). **whitelists()** gives every server that has one.
+- **editWhitelist(id, add, remove)** and **setWhitelistEnabled(id, enabled)** change the files. Turning a whitelist on also sets enforce-whitelist, so players taken off it are kicked.
+- The manager's **whitelistSet** action does the same for a running server too, see Server manager.
 
 # Commands
 All commands start with "mcservers", some functionality is only available through function calls or the website package.
@@ -287,7 +303,10 @@ The managers response will be an array with a success set, which is a boolean in
   - **message**: said to players as the first warning instead of "The server is restarting for a backup in ...". Reminders follow at 30, 10, 5 and 1 minutes and 10 seconds.
 
   Waiting for its time doesn't hold up other servers' backups, only the stopping and backing up is done one server at a time.
-- **cancelBackup**: Cancels the server's queued backup, if it hasn't started stopping the server yet. Players who were warned are told.
+- **cancelBackup**: Cancels the server's queued backup or restart, if it hasn't started stopping the server yet. Players who were warned are told.
+- **whitelistSet**: Changes the server's whitelist. The extra data is an array with any of **add** (a list of ['uuid', 'name']), **remove** (a list of UUIDs) and **enabled** (bool). A running server is told with `whitelist on/off` and `whitelist reload` (`globalwhitelist reload` for a proxy). The response has **changed**, **reloaded** and the new **whitelist**.
+- **queueRestart**: Stops the server and starts it again, with the same warnings as backups. The extra data can be an array with **warnSeconds** (10 by default) and **message**. Proxies have no say command, so their players aren't warned.
+- **proxyRoutes**, **proxySaveRoutes**, **proxyChecks**, **proxyFix**: For a Velocity proxy, see Proxies above. proxySaveRoutes takes ['routes', 'default' (a list of servers), 'keep'] and reloads a running proxy, its response lists servers that need a restart for server-ip as **restartNeeded**. proxyChecks also says when a running server's settings changed since it started. proxyFix takes ['fix', 'server'] and its response has **restart**, the id of a running server that needs a restart for the fix, or null.
 - **backupStatus**: Gets the server's queued or running backup as **job** (name, auto, phase, message, startAt, secondsLeft and waitingForAnotherBackup, or null) and how its last queued backup went as **lastResult** (name, success, error and time, or null). The phase is waiting (until startAt), queued (time is up, waiting for another server's backup or for the server to finish starting), stopping or backup.
 - **kill**: Kills the minecraft server process or the backup process, whichever is running, if both are somehow running, it will kill the minecraft server first and a second go will be needed to get the backup process.
 
@@ -358,6 +377,7 @@ Here is an example of the mcserversInfo.json file that holds the server data for
     "autoBackup": {
         "enabled": true,
         "time": "04:00",
+        "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
         "keep": {
             "daily": 3,
             "weekly": 1,
