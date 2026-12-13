@@ -1100,9 +1100,10 @@ class mcservers{
      * @param string $type The type of minecraft server.
      * @param string|null $channel The update channel to use.
      * @param string|null $after Specifies weather to show all versions after a specific version.
+     * @param bool $includeAfter Whether to include the $after version itself too, such as for updating to a newer build of the same version.
      * @return array|null The list of versions matching the criteria on success or false on failure.
      */
-    public static function listVersions(string $type, ?string $channel=null, ?string $after=null):?array{
+    public static function listVersions(string $type, ?string $channel=null, ?string $after=null, bool $includeAfter=false):?array{
         $getLatest = self::serverTypeGetLatestInfo($type);
         if(!is_array($getLatest)){
             mklog(2, "Failed to get info on how to get the latest version of server type " . $type);
@@ -1122,17 +1123,14 @@ class mcservers{
             return null;
         }
 
-        if(is_string($after)){
+        if(is_string($after) && $after !== ""){
             foreach($versions as $key => $version){
-                $comparison = self::compareMinecraftVersions($version, $after);
-                if($comparison === -2){
-                    mklog(2, "Comparison failed");
-                    return [];
-                }
-                if($comparison !== 1){
+                $comparison = self::compareServerVersions($type, (string) $version, $after);
+                if($comparison !== 1 && !($includeAfter && $comparison === 0)){
                     unset($versions[$key]);
                 }
             }
+            $versions = array_values($versions);
         }
 
         return $versions;
@@ -1146,6 +1144,9 @@ class mcservers{
      * @return array|null A list of available special versions on success or null on failure.
      */
     public static function listSpecialVersions(string $type, string $version, ?string $channel=null):?array{
+        if(trim($version) === ""){
+            return [];
+        }
         $getLatest = self::serverTypeGetLatestInfo($type);
         if(!is_array($getLatest)){
             mklog(2, "Failed to get info on how to get the latest version of server type " . $type);
@@ -1729,6 +1730,23 @@ class mcservers{
         return $result;
     }
     /**
+     * Compares two versions of a server type: proxies (Velocity, Waterfall, BungeeCord) have their own version numbers such as "4.3.2-SNAPSHOT",
+     * other types use Minecraft versions. If a Minecraft comparison can't be made (such as when its release times can't be fetched), the
+     * versions are compared as plain version numbers instead.
+     *
+     * @return integer 1 if v1 is newer, -1 if v2 is newer, 0 when equal.
+     */
+    public static function compareServerVersions(string $type, string $v1, string $v2):int{
+        if(!in_array(strtolower($type), ["velocity", "waterfall", "bungeecord"], true)){
+            $comparison = self::compareMinecraftVersions($v1, $v2);
+            if($comparison !== -2){
+                return $comparison;
+            }
+        }
+        // version_compare puts "4.3.2-SNAPSHOT" after 4.3.1 and before 4.3.2.
+        return version_compare($v1, $v2);
+    }
+    /**
      * Compares two minecraft 1.x.x versions with support for -prex and -rcx and integer versions.
      *
      * @param string $v1 The first version.
@@ -2035,11 +2053,13 @@ class mcservers{
                 "args" => [
                     "--0",
                     "--1",
-                    "--2"
+                    "--2",
+                    "--3"
                 ],
                 "defArgs" => [
                     1 => null,
-                    2 => null
+                    2 => null,
+                    3 => false
                 ]
             ],
             "listSpecialVersions" => [
@@ -3866,12 +3886,13 @@ class mcservers{
                 }
                 // With BungeeCord forwarding on, Paper expects BungeeCord's data rather than Velocity's and turns players away
                 // ("If you wish to use IP forwarding, please enable it in your BungeeCord config as well!").
+                // Paper 26.x and newer don't have a spigot.yml, so there is only something to check on older servers.
                 $spigotFile = is_string($dir) ? self::joinPath($dir, "spigot.yml") : "";
                 $spigot = is_file($spigotFile) ? yaml::parseFile($spigotFile) : null;
-                if(!is_array($spigot)){
-                    $checks[] = $check(false, "warning", "spigot.yml couldn't be read, start the server once to make it");
+                if(is_file($spigotFile) && !is_array($spigot)){
+                    $checks[] = $check(false, "warning", "spigot.yml couldn't be read");
                 }
-                else{
+                elseif(is_array($spigot)){
                     $checks[] = $check(($spigot['settings']['bungeecord'] ?? false) !== true, "error", "BungeeCord forwarding is off in spigot.yml, as Velocity's is used instead", "spigotBungeecord");
                 }
             }
