@@ -10,7 +10,7 @@
         },
         {
             "id": "communicator_server",
-            "min": "1.19.1"
+            "min": "1.19.2"
         },
         {
             "id": "e_java",
