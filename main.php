@@ -14,6 +14,9 @@ class mcservers{
     private static $pendingWhitelistSettings = [];
     private const BACKUP_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
     private static $invalidBackupTimeWarned = [];
+    private static $moveWorkerProcs = [];      // move token => the moveWorker process started for it
+    private static $isMoveWorker = false;
+    private static $lastMoveTick = 0;
     //CLI functions
     /**
      * @internal
@@ -633,7 +636,11 @@ class mcservers{
      * @param array $serverData An array of overrides to the default server information such as the servers name, memory and more, see the github readme Server Data section.
      * @return string|false The id of the server on success or false on failure.
      */
-    public static function createServer(array $version=[], array $serverData=[]):string|false{
+    public static function createServer(array $version=[], array $serverData=[], ?string $id=null):string|false{
+        if($id !== null && (preg_match('/^\d{3}$/', $id) !== 1 || $id === "000")){
+            mklog(2, "Invalid server id " . $id);
+            return false;
+        }
         $version = self::makeVersionInfo($version);
         if(!is_array($version)){
             mklog(2, "Failed to populate version information");
@@ -658,7 +665,15 @@ class mcservers{
         
         $serversPath = self::serverDir();
         $server = 1;
-        while($server < 999){
+        // The main PC chooses ids when there are nodes, so they are unique across PCs.
+        if($id !== null){
+            if(file_exists(self::joinPath($serversPath, $id))){
+                mklog(2, "Server " . $id . " already exists on this PC");
+                return false;
+            }
+            $server = $id;
+        }
+        while($id === null && $server < 999){
             $server = str_pad($server,3,"0",STR_PAD_LEFT);
             if(file_exists(self::joinPath($serversPath, $server))){
                 $server ++;
@@ -1956,6 +1971,11 @@ class mcservers{
         self::manager_runBackupJobs();
 
         self::$bypassCommunicatorRunRequrement = false;
+
+        if(time() - self::$lastMoveTick >= 5){
+            self::$lastMoveTick = time();
+            self::moveTick();
+        }
     }
     /**
      * @internal
@@ -2027,171 +2047,141 @@ class mcservers{
     public static function communicatorServerActions():array{
         return [
             "manage" => [
-                "function" => "mcservers::manager_run",
-                "args" => [
-                    "--0",
-                    "--1",
-                    "--2"
-                ],
-                "defArgs" => [
-                    2 => null
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["manage", "--0", "--1", "--2"],
+                "defArgs" => [2 => null]
             ],
-
             "getManagerStates" => [
-                "function" => "mcservers::manager_getServerStates",
-                "args" => [
-                    "--0",
-                ],
-                "defArgs" => [
-                    0 => false
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["getManagerStates", "--0"],
+                "defArgs" => [0 => false]
             ],
-
             "listVersions" => [
-                "function" => "mcservers::listVersions",
-                "args" => [
-                    "--0",
-                    "--1",
-                    "--2",
-                    "--3"
-                ],
-                "defArgs" => [
-                    1 => null,
-                    2 => null,
-                    3 => false
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["listVersions", "--0", "--1", "--2", "--3"],
+                "defArgs" => [1 => null, 2 => null, 3 => false]
             ],
             "listSpecialVersions" => [
-                "function" => "mcservers::listSpecialVersions",
-                "args" => [
-                    "--0",
-                    "--1",
-                    "--2"
-                ],
-                "defArgs" => [
-                    2 => null
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["listSpecialVersions", "--0", "--1", "--2"],
+                "defArgs" => [2 => null]
             ],
             "listChannels" => [
-                "function" => "mcservers::listChannels",
-                "args" => [
-                    "--0"
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["listChannels", "--0"]
             ],
             "whitelists" => [
-                "function" => "mcservers::whitelists"
+                "function" => "mcservers::nodeCall",
+                "args" => ["whitelists"]
             ],
             "commonSettings" => [
-                "function" => "mcservers::commonSettings",
-                "args" => [
-                    "--0",
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["commonSettings", "--0"]
             ],
             "memoryOverview" => [
-                "function" => "mcservers::memoryOverview"
+                "function" => "mcservers::nodeCall",
+                "args" => ["memoryOverview"]
             ],
             "backupOverview" => [
-                "function" => "mcservers::backupOverview",
-                "args" => [
-                    "--0",
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["backupOverview", "--0"]
             ],
             "setAutoBackupSettings" => [
-                "function" => "mcservers::setAutoBackupSettings",
-                "args" => [
-                    "--0",
-                    "--1",
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["setAutoBackupSettings", "--0", "--1"]
             ],
             "lookupPlayer" => [
-                "function" => "mcservers::lookupPlayer",
-                "args" => [
-                    "--0",
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["lookupPlayer", "--0"]
             ],
             "serverInfo" => [
-                "function" => "mcservers::serverInfo",
-                "args" => [
-                    "--0",
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["serverInfo", "--0"]
             ],
             "serverDir" => [
-                "function" => "mcservers::serverDir",
-                "args" => [
-                    "--0",
-                ],
-                "defArgs" => [
-                    0 => ""
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["serverDir", "--0"],
+                "defArgs" => [0 => ""]
             ],
             "deleteServer" => [
-                "function" => "mcservers::deleteServer",
-                "args" => [
-                    "--0",
-                    true
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["deleteServer", "--0", true]
             ],
             "createServer" => [
-                "function" => "mcservers::createServer",
-                "args" => [
-                    "--0",
-                    "--1"
-                ],
-                "defArgs" => [
-                    0 => [],
-                    1 => []
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["createServer", "--0", "--1"],
+                "defArgs" => [0 => [], 1 => []]
             ],
             "updateServer" => [
-                "function" => "mcservers::updateServer",
-                "args" => [
-                    "--0",
-                    "--1",
-                    "--2"
-                ],
-                "defArgs" => [
-                    1 => [],
-                    2 => false
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["updateServer", "--0", "--1", "--2"],
+                "defArgs" => [1 => [], 2 => false]
             ],
             "whatIsTheStartCommand" => [
-                "function" => "mcservers::whatIsTheStartCommand",
-                "args" => [
-                    "--0",
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["whatIsTheStartCommand", "--0"]
             ],
             "serverPropertiesFileInfo" => [
-                "function" => "mcservers::serverPropertiesFileInfo"
+                "function" => "mcservers::nodeCall",
+                "args" => ["serverPropertiesFileInfo"]
             ],
             "parseServerPropertiesFile" => [
-                "function" => "mcservers::parseServerPropertiesFile",
-                "args" => [
-                    "--0",
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["parseServerPropertiesFile", "--0"]
             ],
             "writeServerPropertiesFile" => [
-                "function" => "mcservers::writeServerPropertiesFile",
-                "args" => [
-                    "--0",
-                    "--1"
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["writeServerPropertiesFile", "--0", "--1"]
             ],
             "listContents" => [
-                "function" => "mcservers::listContents",
-                "args" => [
-                    "--0",
-                    "--1"
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["listContents", "--0", "--1"]
             ],
             "addModrinthContentToServer" => [
-                "function" => "mcservers::addModrinthContentToServer",
-                "args" => [
-                    "--0",
-                    "--1",
-                    "--2",
-                    "--3"
-                ]
+                "function" => "mcservers::nodeCall",
+                "args" => ["addModrinthContentToServer", "--0", "--1", "--2", "--3"]
+            ],
+            "editServerPropertiesFile" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["editServerPropertiesFile", "--0", "--1"]
+            ],
+            "createServerOn" => [
+                "function" => "mcservers::createServerOn",
+                "args" => ["--0", "--1", "--2"]
+            ],
+            "nodeLocal" => [
+                "function" => "mcservers::nodeLocal",
+                "args" => ["--0", "--1"]
+            ],
+            "listNodes" => [
+                "function" => "mcservers::listNodes",
+                "args" => []
+            ],
+            "moveServer" => [
+                "function" => "mcservers::moveServer",
+                "args" => ["--0", "--1"]
+            ],
+            "moveStatus" => [
+                "function" => "mcservers::moveStatus",
+                "args" => ["--0"],
+                "defArgs" => [0 => ""]
+            ],
+            "saveNode" => [
+                "function" => "mcservers::saveNode",
+                "args" => ["--0", "--1", "--2", "--3"]
+            ],
+            "removeNode" => [
+                "function" => "mcservers::removeNode",
+                "args" => ["--0"]
+            ],
+            "serverNode" => [
+                "function" => "mcservers::serverNode",
+                "args" => ["--0"]
+            ],
+            "nodeFiles" => [
+                "function" => "mcservers::nodeFiles",
+                "args" => ["--0", "--1", "--2", "--3"],
+                "defArgs" => [3 => null]
             ],
         ];
     }
@@ -2274,6 +2264,13 @@ class mcservers{
             ];
         }
 
+        if(in_array($action, ["start", "backup", "queueBackup", "queueRestart", "setSettings", "whitelistSet", "proxySaveRoutes", "proxyFix", "proxyServerFix", "proxySetServerIp"], true) && self::moveLockInfo($id) !== null){
+            return [
+                'success' => false,
+                'error' => "Server " . $id . " is being moved to another PC"
+            ];
+        }
+
         if($action === "start" && $extra === "prerun"){
             if($serverInfo['setup']['startServerToMakeConfigFiles']){
                 if(network::ping("127.0.0.1", $serverInfo['spec']['defaultPort'], 0.100)){
@@ -2312,6 +2309,10 @@ class mcservers{
                 if(!empty($newLines)){
                     $serverStats['newoutput'] .= $newLines . "\n";
                 }
+            }
+            else{
+                // A log that appears later, such as on a new server's first start, is read from its first line.
+                self::manager_readNewLogLines($logFile, true);
             }
         }
 
@@ -2500,6 +2501,12 @@ class mcservers{
                     'success' => false,
                     'error' => $error
                 ];
+            }
+
+            // A server started for the first time has no log yet, so the console shows its log from the first line once it appears.
+            $logFile = self::joinPath($serverDir, "logs", "latest.log");
+            if(!is_file($logFile)){
+                self::manager_readNewLogLines($logFile, true);
             }
 
             $descriptorspec[0] = ['pipe', 'r'];
@@ -2823,7 +2830,7 @@ class mcservers{
             return $result;
         }
         elseif($action === "proxyRoutes"){
-            $routes = self::proxyRoutes($id);
+            $routes = self::proxyRoutes($id, self::proxyRemoteArg($extra));
             return $routes === false ? ['success' => false, 'error' => "This isn't a Velocity proxy, or its velocity.toml couldn't be read (it is made the first time the proxy starts)"] : ['success' => true, 'routes' => $routes];
         }
         elseif($action === "proxySaveRoutes"){
@@ -2834,7 +2841,7 @@ class mcservers{
                 ];
             }
             $default = $extra['default'] ?? null;
-            $result = self::setProxyRoutes($id, $extra['routes'], is_array($default) || is_string($default) ? $default : null, is_array($extra['keep'] ?? null) ? $extra['keep'] : []);
+            $result = self::setProxyRoutes($id, $extra['routes'], is_array($default) || is_string($default) ? $default : null, is_array($extra['keep'] ?? null) ? $extra['keep'] : [], self::proxyRemoteArg($extra), is_array($extra['serverIps'] ?? null) ? $extra['serverIps'] : []);
             if(!$result['success']){
                 return $result;
             }
@@ -2850,17 +2857,21 @@ class mcservers{
             return $result;
         }
         elseif($action === "proxyChecks"){
-            $routes = self::proxyRoutes($id);
+            $remote = self::proxyRemoteArg($extra);
+            $routes = self::proxyRoutes($id, $remote);
             $startSettings = [];
             $states = [];
             foreach(is_array($routes) ? array_filter($routes['serverIds']) : [] as $serverId){
+                if(!self::validateId((string) $serverId, false)){
+                    continue; // On another PC
+                }
                 self::manager_run((string) $serverId, "thisIsNotAnAction");
                 $states[$serverId] = self::$serverStats[$serverId]['state'] ?? "stopped";
                 if(in_array($states[$serverId], ["online", "starting"], true) && is_array(self::$localServerStats[$serverId]['startSettings'] ?? null)){
                     $startSettings[$serverId] = self::$localServerStats[$serverId]['startSettings'];
                 }
             }
-            $checks = self::proxyChecks($id, $startSettings);
+            $checks = self::proxyChecks($id, $startSettings, $remote, is_array($extra['serverIps'] ?? null) ? $extra['serverIps'] : []);
             if($checks === false){
                 return [
                     'success' => false,
@@ -2872,18 +2883,92 @@ class mcservers{
                 $server['job'] = self::backupJobSummary((string) $serverId);
             }
             unset($server);
-            return [
+            $result = [
                 'success' => true,
                 'checks' => $checks,
                 'proxyState' => $serverStats['state']
             ];
+            if(is_array($extra) && ($extra['forMain'] ?? false) === true){
+                // The main PC checks the servers on other PCs against it, it doesn't pass it on to the website.
+                $result['secret'] = self::proxySecret($id);
+            }
+            return $result;
+        }
+        elseif($action === "proxyContext"){
+            // For the main PC, to fix a server on another PC that is behind this proxy.
+            $routes = self::isProxy($id) ? self::proxyRoutes($id, self::proxyRemoteArg($extra)) : false;
+            if($routes === false){
+                return [
+                    'success' => false,
+                    'error' => "This isn't a Velocity proxy, or its velocity.toml couldn't be read"
+                ];
+            }
+            return ['success' => true, 'routes' => $routes, 'secret' => self::proxySecret($id), 'port' => self::serverPort($id)];
+        }
+        elseif($action === "proxyServerChecks"){
+            // This server is behind a proxy on another PC, see nodeProxy().
+            $context = is_array($extra) ? $extra : [];
+            $context['startSettings'] = in_array($serverStats['state'], ["online", "starting"], true) && is_array($localServerStats['startSettings'] ?? null) ? $localServerStats['startSettings'] : null;
+            $server = self::proxyServerChecks($id, $context);
+            if($server === false){
+                return [
+                    'success' => false,
+                    'error' => "Unable to read server info"
+                ];
+            }
+            if(is_bool($context['reached'] ?? null) && $serverStats['state'] === "online"){
+                $server['checks'][] = [
+                    'ok' => $context['reached'],
+                    'level' => "error",
+                    'text' => "The proxy's PC can connect to it on port " . self::serverPort($id) . ($context['reached'] ? "" : ", check this PC's firewall lets in connections to that port from the proxy's PC"),
+                    'fix' => null
+                ];
+            }
+            $server['state'] = $serverStats['state'];
+            $server['job'] = self::backupJobSummary($id);
+            return ['success' => true, 'server' => $server];
+        }
+        elseif($action === "proxyServerFix"){
+            $fix = (is_array($extra) && is_string($extra['fix'] ?? null)) ? $extra['fix'] : "";
+            $secret = (is_array($extra) && is_string($extra['secret'] ?? null)) ? $extra['secret'] : null;
+            $serverIp = (is_array($extra) && is_string($extra['serverIp'] ?? null)) ? $extra['serverIp'] : "";
+            $result = self::proxyServerFix($id, $fix, $secret, $serverIp);
+            if($result['success']){
+                $serverStats['newoutput'] .= self::manager_message(1, "Fixed " . $fix . " for a proxy on another PC", $id);
+            }
+            if($result['restart'] !== null && $serverStats['state'] === "stopped"){
+                $result['restart'] = null;
+            }
+            return $result;
+        }
+        elseif($action === "proxySetServerIp"){
+            // This server is behind a proxy on another PC, see nodeProxy().
+            $serverIp = (is_array($extra) && is_string($extra['serverIp'] ?? null)) ? $extra['serverIp'] : "";
+            $properties = self::parseServerPropertiesFile($id);
+            if(!is_array($properties) || ($properties['server-ip'] ?? "") === $serverIp){
+                // A server that hasn't made its server.properties yet listens on every address.
+                return ['success' => true, 'changed' => false, 'running' => false];
+            }
+            if(!self::editServerPropertiesFile($id, ['server-ip' => $serverIp])){
+                return [
+                    'success' => false,
+                    'error' => "Failed to change server-ip in server.properties"
+                ];
+            }
+            $serverStats['newoutput'] .= self::manager_message(1, "server-ip set to " . ($serverIp === "" ? "blank" : $serverIp) . " for a proxy on another PC", $id);
+            return ['success' => true, 'changed' => true, 'running' => $serverStats['state'] !== "stopped"];
         }
         elseif($action === "proxyFix"){
             $fix = (is_array($extra) && is_string($extra['fix'] ?? null)) ? $extra['fix'] : "";
             $serverId = (is_array($extra) && is_string($extra['server'] ?? null) && $extra['server'] !== "") ? $extra['server'] : null;
-            $result = self::proxyFix($id, $fix, $serverId);
+            $result = self::proxyFix($id, $fix, $serverId, self::proxyRemoteArg($extra), is_array($extra['serverIps'] ?? null) ? $extra['serverIps'] : []);
             if($result['success']){
                 $serverStats['newoutput'] .= self::manager_message(1, "Fixed " . $fix . ($serverId === null ? "" : " for server " . $serverId), $id);
+            }
+            // A running proxy picks up new addresses without restarting.
+            $result['reloaded'] = false;
+            if($result['success'] && $fix === "proxyAddresses" && in_array($serverStats['state'], ["online", "starting"], true)){
+                $result['reloaded'] = self::manager_sendCommandToServer($id, "velocity reload");
             }
             // A restart is only needed if it is running.
             if($result['restart'] !== null && (self::$serverStats[$result['restart']]['state'] ?? "stopped") === "stopped" && $result['restart'] !== $id){
@@ -3041,8 +3126,15 @@ class mcservers{
      * A new log is recognised by its first line being different, or it being shorter than what was already read,
      * so it is still noticed when the new log has already grown past the old one's length by the time it is next read.
      */
-    private static function manager_readNewLogLines(string $file):array{
+    private static function manager_readNewLogLines(string $file, bool $missing=false):array{
         static $tracked = [];
+
+        if($missing){
+            if(!isset($tracked[$file])){
+                $tracked[$file] = ['pos' => 0, 'head' => ''];
+            }
+            return [];
+        }
 
         $fp = @fopen($file, "rb");
         if(!$fp){
@@ -3182,6 +3274,1773 @@ class mcservers{
         }
 
         return $states;
+    }
+
+    //Nodes
+    /*
+     * Other PCs (nodes) can run their own servers: each runs PHP-CLI with mcservers and communicator_server, and is fully in charge of its own servers.
+     * The main PC, the one the website talks to, has a list of the nodes and a map of which server id is on which node.
+     * Communicator actions (see communicatorServerActions) go through nodeCall(), which runs them here or forwards them to the node that has the server.
+     * A node is an ordinary mcservers install, it doesn't know it is one.
+     */
+    private static $nodeStatus = [];
+
+    /**
+     * How each communicator action is handled when there are nodes: [the local function, route].
+     * Routes: "id" (the first argument is a server id: run where that server is), "merge" (run on every PC and combine the results), "local" (only on the main PC).
+     */
+    private const NODE_ROUTES = [
+        'manage' => ['manager_run', 'id'],
+        'getManagerStates' => ['manager_getServerStates', 'merge'],
+        'listVersions' => ['listVersions', 'local'],
+        'listSpecialVersions' => ['listSpecialVersions', 'local'],
+        'listChannels' => ['listChannels', 'local'],
+        'whitelists' => ['whitelists', 'merge'],
+        'commonSettings' => ['commonSettings', 'id'],
+        'memoryOverview' => ['memoryOverview', 'merge'],
+        'backupOverview' => ['backupOverview', 'id'],
+        'setAutoBackupSettings' => ['setAutoBackupSettings', 'id'],
+        'lookupPlayer' => ['lookupPlayer', 'local'],
+        'serverInfo' => ['serverInfo', 'id'],
+        'serverDir' => ['serverDir', 'id'],
+        'deleteServer' => ['deleteServer', 'id'],
+        'createServer' => ['createServer', 'local'],
+        'updateServer' => ['updateServer', 'id'],
+        'whatIsTheStartCommand' => ['whatIsTheStartCommand', 'id'],
+        'serverPropertiesFileInfo' => ['serverPropertiesFileInfo', 'local'],
+        'parseServerPropertiesFile' => ['parseServerPropertiesFile', 'id'],
+        'writeServerPropertiesFile' => ['writeServerPropertiesFile', 'id'],
+        'editServerPropertiesFile' => ['editServerPropertiesFile', 'id'],
+        'listContents' => ['listContents', 'id'],
+        'addModrinthContentToServer' => ['addModrinthContentToServer', 'id'],
+        // Only ever run on the PC asked, used by the main PC to talk to nodes.
+        'nodeHello' => ['nodeHello', 'local'],
+        'nodeFiles' => ['nodeFilesLocal', 'local'],
+        'proxyBackends' => ['proxyBackends', 'local'],
+        // The steps of moving a server, run on the PC it is moving from or to, see moveWorker().
+        'moveLock' => ['moveLock', 'local'],
+        'moveUnlock' => ['moveUnlock', 'local'],
+        'moveList' => ['moveList', 'local'],
+        'moveRead' => ['moveRead', 'local'],
+        'moveDetach' => ['moveDetach', 'local'],
+        'moveReattach' => ['moveReattach', 'local'],
+        'moveCleanup' => ['moveCleanup', 'local'],
+        'moveBegin' => ['moveBegin', 'local'],
+        'moveWrite' => ['moveWrite', 'local'],
+        'moveAttach' => ['moveAttach', 'local'],
+        'moveAbort' => ['moveAbort', 'local'],
+    ];
+    // Manager actions of proxies, which the main PC coordinates when the proxy and its servers can be on different PCs, see nodeProxy().
+    private const NODE_PROXY_ACTIONS = ['proxyRoutes', 'proxySaveRoutes', 'proxyChecks', 'proxyFix'];
+    // Actions that can take a long time on a node, such as downloading a server.
+    private const NODE_SLOW_ACTIONS = ['createServer', 'updateServer', 'deleteServer', 'addModrinthContentToServer'];
+
+    /**
+     * Runs a communicator action here or on the node that has the server. See NODE_ROUTES.
+     * @internal Called by communicator_server for the actions in communicatorServerActions().
+     */
+    public static function nodeCall(string $action, mixed ...$args):mixed{
+        $route = self::NODE_ROUTES[$action] ?? null;
+        if($route === null){
+            mklog(2, "Unknown action " . $action);
+            return false;
+        }
+        [$function, $mode] = $route;
+
+        if($mode === "local" || ($mode === "id" && self::nodes() === [])){
+            return self::nodeRunLocal($function, $args);
+        }
+
+        if($mode === "id"){
+            // A server being moved can be looked at, not changed.
+            $moving = self::moveBusyJobs()[(string) ($args[0] ?? "")] ?? null;
+            if($moving !== null && !self::moveAllowedWhileMoving($action, $args)){
+                $error = "Server " . $moving['id'] . " is being moved to " . self::pcLabel($moving['to']) . ", it can be changed again once it has moved";
+                return $action === "manage" ? ['success' => false, 'error' => $error] : false;
+            }
+            if($action === "manage" && in_array($args[1] ?? null, self::NODE_PROXY_ACTIONS, true)){
+                return self::nodeProxy((string) ($args[0] ?? ""), (string) $args[1], $args[2] ?? null);
+            }
+            $result = self::nodeCallById($action, $args);
+            if($moving !== null && $action === "manage" && ($args[1] ?? null) === "getStats" && is_array($result['stats'] ?? null)){
+                $result['stats']['state'] = "moving";
+            }
+            // Proxies on other PCs are given a server's new port, as its own PC only knows about its own proxies.
+            if($action === "manage" && ($args[1] ?? null) === "setSettings" && is_array($result) && !empty($result['success']) && in_array("port", $result['changed'] ?? [], true)){
+                $result['proxies'] = array_values(array_unique(array_merge($result['proxies'] ?? [], self::nodeProxyPortChanged((string) $args[0]))));
+            }
+            return $result;
+        }
+
+        return self::nodeMerge($action, $function, $args);
+    }
+    /**
+     * Runs an "id" action where the server is, see NODE_ROUTES.
+     */
+    private static function nodeCallById(string $action, array $args):mixed{
+        $function = self::NODE_ROUTES[$action][0];
+        $id = (string) ($args[0] ?? "");
+        $nodeName = self::validateId($id, true) ? self::serverNode($id) : null;
+        if($nodeName === null){
+            return self::nodeRunLocal($function, $args);
+        }
+        $result = self::nodeForward($nodeName, $action, $args);
+        if($result['success']){
+            if($action === "deleteServer" && $result['result'] === true){
+                self::nodeForgetServer($id);
+            }
+            return $result['result'];
+        }
+        // The website shows manager errors, other actions just fail.
+        return $action === "manage" ? ['success' => false, 'error' => $result['error']] : false;
+    }
+    /**
+     * Runs an action's local function, with what the main PC sent. Nodes get every forwarded action through this.
+     * @internal Called by communicator_server for the nodeLocal action.
+     */
+    public static function nodeLocal(string $action, array $args):mixed{
+        $route = self::NODE_ROUTES[$action] ?? null;
+        if($route === null){
+            mklog(2, "The main PC asked for an unknown action: " . $action);
+            return false;
+        }
+        return self::nodeRunLocal($route[0], array_values($args));
+    }
+    private static function nodeRunLocal(string $function, array $args):mixed{
+        if($function === "manager_run"){
+            // manager_run only accepts calls from communicator_server, which this is, one step removed.
+            self::$bypassCommunicatorRunRequrement = true;
+            try{
+                return self::manager_run(...$args);
+            }
+            finally{
+                self::$bypassCommunicatorRunRequrement = false;
+            }
+        }
+        return self::$function(...$args);
+    }
+
+    /**
+     * The nodes this PC sends actions to: name => ['address', 'port', 'password' (base64, as the communicator stores it)].
+     */
+    public static function nodes():array{
+        $nodes = settings::read('nodes');
+        return is_array($nodes) ? $nodes : [];
+    }
+    /**
+     * Which node a server is on, or null if it is on this PC (or unknown).
+     */
+    public static function serverNode(string $id):?string{
+        $serversDir = self::serverDir();
+        if(is_string($serversDir) && is_file(self::joinPath($serversDir, $id, "mcserversInfo.json"))){
+            return null;
+        }
+        $map = self::nodeServerMap();
+        $nodeName = $map[$id]['node'] ?? null;
+        return is_string($nodeName) && isset(self::nodes()[$nodeName]) ? $nodeName : null;
+    }
+    /**
+     * The servers known to be on nodes: id => ['node', 'name', 'type', 'version', 'memory'], as last seen.
+     * It is kept so servers on a node that can't be reached are still shown, and their ids aren't given out again.
+     */
+    private static function nodeServerMap():array{
+        $map = settings::read('nodeServers');
+        return is_array($map) ? $map : [];
+    }
+    private static function nodeSaveServerMap(array $map):void{
+        ksort($map);
+        if($map !== self::nodeServerMap() && !settings::set('nodeServers', $map, true)){
+            mklog(2, "Failed to save which servers are on which PC");
+        }
+    }
+    private static function nodeForgetServer(string $id):void{
+        $map = self::nodeServerMap();
+        unset($map[$id]);
+        self::nodeSaveServerMap($map);
+    }
+
+    /**
+     * Sends an action to a node.
+     *
+     * @return array ['success' => bool, 'result' => what the action returned, 'error' => why it failed].
+     */
+    private static function nodeForward(string $nodeName, string $action, array $args, ?array $node=null):array{
+        $node = $node ?? (self::nodes()[$nodeName] ?? null);
+        if(!is_array($node)){
+            return ['success' => false, 'result' => null, 'error' => "There is no PC called " . $nodeName];
+        }
+        // A PC that couldn't be reached isn't tried again for a while, so pages don't wait on it every time.
+        $status = self::$nodeStatus[$nodeName] ?? null;
+        if(is_array($status) && !$status['up'] && microtime(true) - $status['checked'] < 15){
+            return ['success' => false, 'result' => null, 'error' => $nodeName . " couldn't be reached: " . $status['error']];
+        }
+
+        $timeout = in_array($action, self::NODE_SLOW_ACTIONS, true) ? 900 : 60;
+        $response = self::nodeRequest($node, [
+            'type' => "custom",
+            'payload' => ['package' => "mcservers", 'action' => "nodeLocal", 'args' => [$action, array_values($args)]]
+        ], $timeout);
+
+        if($response === null || !is_array($response) || !isset($response['success'])){
+            $error = is_string($response) ? $response : "No answer";
+            self::$nodeStatus[$nodeName] = ['up' => false, 'checked' => microtime(true), 'error' => $error];
+            mklog(2, "PC " . $nodeName . " couldn't be reached: " . $error);
+            return ['success' => false, 'result' => null, 'error' => $nodeName . " couldn't be reached: " . $error];
+        }
+        self::$nodeStatus[$nodeName] = ['up' => true, 'checked' => microtime(true), 'error' => ""];
+        if(!$response['success']){
+            $error = (string) ($response['error'] ?? "unknown error");
+            if(str_contains($error, "nodeLocal")){
+                $error = "it needs mcservers 1.31.0 or newer";
+            }
+            return ['success' => false, 'result' => null, 'error' => $nodeName . ": " . $error];
+        }
+        return ['success' => true, 'result' => $response['result'] ?? null, 'error' => ""];
+    }
+    /**
+     * Sends a communicator request with a node's own password, the same way communicator_client does with this PC's password.
+     *
+     * @return array|string|null The node's response, or an error message.
+     */
+    private static function nodeRequest(array $node, array $data, int $timeout):array|string|null{
+        if(!class_exists('communicator') || !function_exists('socket_create')){
+            return "the communicator package or sockets extension isn't loaded";
+        }
+        $address = (string) ($node['address'] ?? "");
+        $ip = filter_var($address, FILTER_VALIDATE_IP) ? $address : gethostbyname($address);
+        if(!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)){
+            return "its address " . $address . " couldn't be found";
+        }
+        $socketError = "";
+        $socket = communicator::connect($ip, (int) ($node['port'] ?? 8080), 3, $socketError);
+        if($socket === null){
+            return $socketError !== "" ? $socketError : "couldn't connect";
+        }
+        // Without these a node that stops answering part way through would hold this PC up for ever.
+        socket_set_option($socket, SOL_SOCKET, SO_RCVTIMEO, ['sec' => $timeout, 'usec' => 0]);
+        socket_set_option($socket, SOL_SOCKET, SO_SNDTIMEO, ['sec' => 30, 'usec' => 0]);
+
+        $data['version'] = 4;
+        $message = json_encode([
+            'name' => communicator::getName(),
+            'password' => (string) ($node['password'] ?? ""),
+            'time' => time(),
+            'data' => $data
+        ]);
+        if(!is_string($message)){
+            communicator::close($socket);
+            return "the request couldn't be encoded";
+        }
+        if(!self::socketSend($socket, base64_encode($message))){
+            communicator::close($socket);
+            return "the request couldn't be sent";
+        }
+        $reply = communicator::receive($socket);
+        communicator::close($socket);
+        if(!is_string($reply) || $reply === ""){
+            return "no answer, check its communicator password and that this PC's name isn't blocked there";
+        }
+
+        $reply = json_decode((string) base64_decode($reply, true), true);
+        if(!is_array($reply) || !isset($reply['data'])){
+            return "an unreadable answer";
+        }
+        // The node answers with its own password, which shows it is the PC it should be.
+        if(($reply['password'] ?? null) !== ($node['password'] ?? "")){
+            return "it answered with a different password";
+        }
+        return is_array($reply['data']) ? $reply['data'] : "an unreadable answer";
+    }
+
+    /**
+     * Sends a message the way communicator::send does, without copying the rest of the message for every part sent, which is slow for large messages.
+     */
+    private static function socketSend(Socket $socket, string $data):bool{
+        $length = strlen($data);
+        if(!socket_write($socket, (string) $length, 20) || socket_read($socket, 2, PHP_BINARY_READ) !== "OK"){
+            return false;
+        }
+        for($sent = 0; $sent < $length; ){
+            $written = socket_write($socket, substr($data, $sent, 65536));
+            if(!$written){
+                return false;
+            }
+            $sent += $written;
+        }
+        return socket_read($socket, 2, PHP_BINARY_READ) === "OK";
+    }
+    /**
+     * Runs a "merge" action on this PC and every node, combining the results.
+     */
+    private static function nodeMerge(string $action, string $function, array $args):mixed{
+        $local = self::nodeRunLocal($function, $args);
+        $nodes = self::nodes();
+
+        if($action === "memoryOverview"){
+            $all = [array_merge(['node' => "", 'label' => "This PC (" . (class_exists('communicator') ? communicator::getName() : "main") . ")", 'reachable' => true], is_array($local) ? $local : [])];
+            foreach($nodes as $nodeName => $node){
+                $result = self::nodeForward((string) $nodeName, $action, $args);
+                $all[] = array_merge(['node' => (string) $nodeName, 'label' => (string) $nodeName, 'reachable' => $result['success'], 'error' => $result['error']], is_array($result['result']) ? $result['result'] : []);
+            }
+            return ['nodes' => $all];
+        }
+
+        // getManagerStates and whitelists: id => info, from every PC.
+        $merged = [];
+        foreach(is_array($local) ? $local : [] as $id => $info){
+            $merged[(string) $id] = (is_array($info) ? $info : []) + ['node' => ""];
+        }
+        $map = self::nodeServerMap();
+        foreach($nodes as $nodeName => $node){
+            $nodeName = (string) $nodeName;
+            $result = self::nodeForward($nodeName, $action, $args);
+            if(!$result['success'] || !is_array($result['result'])){
+                if($action === "getManagerStates"){
+                    // Servers on a PC that can't be reached are still listed, as they were last seen.
+                    foreach($map as $id => $known){
+                        if(($known['node'] ?? null) === $nodeName && !isset($merged[$id])){
+                            $merged[$id] = array_intersect_key($known, array_flip(['name', 'type', 'version', 'memory'])) + ['state' => "unreachable", 'node' => $nodeName];
+                        }
+                    }
+                }
+                continue;
+            }
+            $seen = [];
+            foreach($result['result'] as $id => $info){
+                $id = (string) $id;
+                if(isset($merged[$id])){
+                    mklog(2, "Server " . $id . " is on both " . ($merged[$id]['node'] === "" ? "this PC" : $merged[$id]['node']) . " and " . $nodeName . ", the one on " . $nodeName . " is hidden until one of them is changed");
+                    continue;
+                }
+                $merged[$id] = (is_array($info) ? $info : []) + ['node' => $nodeName];
+                $seen[] = $id;
+            }
+            if($action === "getManagerStates"){
+                // The map follows what the node has: servers made there by hand appear, deleted ones go.
+                foreach($map as $id => $known){
+                    if(($known['node'] ?? null) === $nodeName && !in_array((string) $id, $seen, true)){
+                        unset($map[$id]);
+                    }
+                }
+                foreach($seen as $id){
+                    $known = $map[$id] ?? [];
+                    $known['node'] = $nodeName;
+                    foreach(['name', 'type', 'version', 'memory'] as $key){
+                        if(isset($merged[$id][$key])){
+                            $known[$key] = $merged[$id][$key];
+                        }
+                    }
+                    $map[$id] = $known;
+                }
+            }
+        }
+        if($action === "getManagerStates"){
+            // Servers of PCs that were removed aren't kept.
+            $map = array_filter($map, fn($known) => isset($nodes[$known['node'] ?? ""]));
+            self::nodeSaveServerMap($map);
+
+            // Servers being moved, including the moment one is on neither PC.
+            foreach(self::moveBusyJobs() as $id => $job){
+                $merged[$id] = ['state' => "moving", 'node' => $merged[$id]['node'] ?? $job['from'], 'move' => self::moveJobSummary($job)] + ($merged[$id] ?? ['name' => $job['name']]);
+            }
+        }
+        ksort($merged);
+        return $merged;
+    }
+
+    /**
+     * Every PC's servers as proxies need them: PC ("" for this one) => proxyBackends(), or null for a PC that can't be reached.
+     */
+    private static function nodeProxyBackends():array{
+        $all = ["" => self::proxyBackends()];
+        foreach(self::nodes() as $nodeName => $node){
+            $result = self::nodeForward((string) $nodeName, "proxyBackends", []);
+            $all[(string) $nodeName] = $result['success'] && is_array($result['result']) ? $result['result'] : null;
+        }
+        return $all;
+    }
+    /**
+     * The address a proxy on one PC connects to another PC with ("" is this PC), or null if it isn't known.
+     * Nodes are reached at the address they were added with. This PC's address is the one it has on the network it reaches the proxy's PC through.
+     */
+    private static function nodeHostFor(string $serverPc, string $proxyPc):?string{
+        if($serverPc === $proxyPc){
+            return "127.0.0.1";
+        }
+        if($serverPc !== ""){
+            $address = (string) (self::nodes()[$serverPc]['address'] ?? "");
+            return $address === "" ? null : $address;
+        }
+        return self::localAddressToward((string) (self::nodes()[$proxyPc]['address'] ?? ""));
+    }
+    /**
+     * This PC's own address on the network an address is reached through, such as 192.168.1.10 when it is 192.168.1.20, or null if it can't be found.
+     */
+    public static function localAddressToward(string $address):?string{
+        $ip = filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) ? $address : gethostbyname($address);
+        if(!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) || !function_exists('socket_create')){
+            return null;
+        }
+        if(str_starts_with($ip, "127.")){
+            return "127.0.0.1";
+        }
+        $socket = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        if($socket === false){
+            return null;
+        }
+        // Connecting a UDP socket doesn't send anything, it only picks the network the address is reached through.
+        $local = null;
+        $found = @socket_connect($socket, $ip, 9) && @socket_getsockname($socket, $local);
+        socket_close($socket);
+        return $found && is_string($local) && filter_var($local, FILTER_VALIDATE_IP) && $local !== "0.0.0.0" ? $local : null;
+    }
+    /**
+     * Where everything is, for a proxy action.
+     *
+     * @return array ['pcs' => nodeProxyBackends(), 'proxyPc' => the proxy's PC, 'pcOf' => server id => its PC,
+     *               'remote' => the servers on other PCs than the proxy's, as setProxyRoutes() takes them, with 'reachable' added].
+     */
+    private static function nodeProxyView(string $proxyId):array{
+        $pcs = self::nodeProxyBackends();
+        $map = self::nodeServerMap();
+        $mapChanged = false;
+        $pcOf = [];
+        foreach($pcs as $pc => $servers){
+            $pc = (string) $pc;
+            if($servers === null){
+                // A PC that can't be reached: its servers as last seen.
+                foreach($map as $id => $known){
+                    if(($known['node'] ?? null) === $pc){
+                        $pcOf[(string) $id] ??= $pc;
+                    }
+                }
+                continue;
+            }
+            foreach($servers as $id => $server){
+                $id = (string) $id;
+                if(isset($pcOf[$id])){
+                    continue; // The same id on two PCs, the first is used, see nodeMerge()
+                }
+                $pcOf[$id] = $pc;
+                // A server made on a node by hand that the servers list hasn't shown yet, so actions for it go to the right PC.
+                if($pc !== "" && ($map[$id]['node'] ?? null) !== $pc){
+                    $map[$id] = ['node' => $pc] + ($map[$id] ?? []);
+                    $map[$id]['node'] = $pc;
+                    $mapChanged = true;
+                }
+            }
+        }
+        if($mapChanged){
+            self::nodeSaveServerMap($map);
+        }
+
+        $proxyPc = $pcOf[$proxyId] ?? (self::serverNode($proxyId) ?? "");
+        $remote = [];
+        $hosts = [];
+        foreach($pcOf as $id => $pc){
+            if($pc === $proxyPc){
+                continue;
+            }
+            $server = is_array($pcs[$pc] ?? null) ? ($pcs[$pc][$id] ?? null) : null;
+            if($server === null){
+                // On a PC that can't be reached, the proxy keeps the address it already has for it.
+                $remote[$id] = ['node' => $pc, 'address' => null, 'proxy' => ($map[$id]['type'] ?? "") === "velocity", 'whitelist' => false, 'reachable' => false];
+                continue;
+            }
+            $hosts[$pc] ??= self::nodeHostFor($pc, $proxyPc) ?? false;
+            $remote[$id] = [
+                'node' => $pc,
+                'address' => $hosts[$pc] === false ? null : $hosts[$pc] . ":" . (int) ($server['port'] ?? 0),
+                'proxy' => (bool) ($server['proxy'] ?? false),
+                'whitelist' => (bool) ($server['whitelist'] ?? false),
+                'reachable' => true
+            ];
+        }
+        return ['pcs' => $pcs, 'proxyPc' => $proxyPc, 'pcOf' => $pcOf, 'remote' => $remote];
+    }
+    /**
+     * The server-ip each server used by a proxy should have: "" if a proxy on another PC uses it, as that needs to reach it over the network,
+     * otherwise "127.0.0.1". Null where it can't be known, as a PC that can't be reached might have a proxy that uses it.
+     *
+     * @param array $uses Proxy id => the server ids it uses, in place of what its velocity.toml has, for routes being saved.
+     */
+    private static function nodeProxyServerIps(array $view, array $uses=[]):array{
+        $usedFrom = [];
+        foreach($view['pcs'] as $pc => $servers){
+            foreach(is_array($servers) ? $servers : [] as $proxyId => $server){
+                if(empty($server['proxy'])){
+                    continue;
+                }
+                foreach($uses[(string) $proxyId] ?? ($server['uses'] ?? []) as $usedId){
+                    $usedFrom[(string) $usedId][(string) $pc] = true;
+                }
+            }
+        }
+        $someoneMissing = in_array(null, $view['pcs'], true);
+        $serverIps = [];
+        foreach($usedFrom as $id => $fromPcs){
+            $id = (string) $id;
+            if(!isset($view['pcOf'][$id])){
+                continue;
+            }
+            $fromElsewhere = array_diff(array_map('strval', array_keys($fromPcs)), [$view['pcOf'][$id]]) !== [];
+            $serverIps[$id] = $fromElsewhere ? "" : ($someoneMissing ? null : "127.0.0.1");
+        }
+        return $serverIps;
+    }
+    /**
+     * Runs a proxy's manager action, giving it the servers on other PCs, and does the parts of it for those servers on their own PCs.
+     * Only the main PC does this, nodes never send anything to each other or to the main PC.
+     */
+    private static function nodeProxy(string $proxyId, string $action, mixed $extra):array{
+        $extra = is_array($extra) ? $extra : [];
+        $view = self::nodeProxyView($proxyId);
+        $proxyPc = $view['proxyPc'];
+        $onProxyPc = fn(array $serverIps) => array_filter($serverIps, fn($id) => ($view['pcOf'][(string) $id] ?? null) === $proxyPc, ARRAY_FILTER_USE_KEY);
+        $manage = function(string $id, string $managerAction, array $data):array{
+            $result = self::nodeCallById("manage", [$id, $managerAction, $data]);
+            return is_array($result) ? $result : ['success' => false, 'error' => "No answer from the server manager"];
+        };
+        $extra['remote'] = array_map(fn($server) => array_diff_key($server, ['reachable' => true]), $view['remote']);
+
+        if($action === "proxyRoutes"){
+            return $manage($proxyId, "proxyRoutes", $extra);
+        }
+
+        if($action === "proxySaveRoutes"){
+            // The servers the new routes use, for where each server needs to listen.
+            $refs = array_merge(is_array($extra['default'] ?? null) ? $extra['default'] : [$extra['default'] ?? ""], is_array($extra['keep'] ?? null) ? $extra['keep'] : []);
+            foreach(is_array($extra['routes'] ?? null) ? $extra['routes'] : [] as $route){
+                $refs = array_merge($refs, is_array($route['servers'] ?? null) ? $route['servers'] : [$route['server'] ?? "", $route['backup'] ?? ""]);
+            }
+            $newUses = [];
+            foreach($refs as $ref){
+                if(is_string($ref) && preg_match('/^s?(\d{3})$/', trim($ref), $m) === 1){
+                    $newUses[] = $m[1];
+                }
+            }
+            $serverIps = self::nodeProxyServerIps($view, [$proxyId => $newUses]);
+            $extra['serverIps'] = $onProxyPc($serverIps);
+            $result = $manage($proxyId, "proxySaveRoutes", $extra);
+            if(empty($result['success'])){
+                return $result;
+            }
+            // Servers on other PCs that the proxy uses now listen on the network, so it can reach them.
+            $result['warnings'] = [];
+            foreach($result['usedIds'] ?? [] as $usedId){
+                $usedId = (string) $usedId;
+                $pc = $view['pcOf'][$usedId] ?? null;
+                if($pc === null || $pc === $proxyPc || ($serverIps[$usedId] ?? null) !== ""){
+                    continue;
+                }
+                if(!($view['remote'][$usedId]['reachable'] ?? false)){
+                    $result['warnings'][] = "Server " . $usedId . " is on " . $pc . ", which can't be reached, so its server-ip couldn't be checked";
+                    continue;
+                }
+                $set = $manage($usedId, "proxySetServerIp", ['serverIp' => ""]);
+                if(empty($set['success'])){
+                    $result['warnings'][] = "Server " . $usedId . " on " . $pc . ": " . ($set['error'] ?? "server-ip couldn't be changed");
+                    continue;
+                }
+                if(!empty($set['changed'])){
+                    $result['serverIpChanged'][] = $usedId;
+                    if(!empty($set['running'])){
+                        $result['restartNeeded'][] = $usedId;
+                    }
+                }
+            }
+            return $result;
+        }
+
+        if($action === "proxyChecks"){
+            $serverIps = self::nodeProxyServerIps($view);
+            $extra['serverIps'] = $onProxyPc($serverIps);
+            $extra['forMain'] = true;
+            $result = $manage($proxyId, "proxyChecks", $extra);
+            $secret = $result['secret'] ?? null;
+            unset($result['secret']);
+            if(empty($result['success']) || !is_array($result['checks'] ?? null)){
+                return $result;
+            }
+            foreach($result['checks']['servers'] as &$server){
+                $server['node'] = $proxyPc;
+            }
+            unset($server);
+
+            // Servers on other PCs are checked there.
+            $map = self::nodeServerMap();
+            foreach($result['checks']['remote'] ?? [] as $id => $remoteServer){
+                $id = (string) $id;
+                $pc = (string) ($view['remote'][$id]['node'] ?? ($map[$id]['node'] ?? ""));
+                $base = ['name' => (string) ($map[$id]['name'] ?? $id), 'type' => (string) ($map[$id]['type'] ?? "unknown"), 'proxyName' => $remoteServer['proxyName'], 'node' => $pc, 'job' => null];
+                if(!($view['remote'][$id]['reachable'] ?? false)){
+                    $result['checks']['servers'][$id] = $base + ['state' => "unreachable", 'checks' => [['ok' => false, 'level' => "warning", 'text' => ($pc === "" ? "This PC" : $pc) . " can't be reached, so this server can't be checked", 'fix' => null]]];
+                    continue;
+                }
+                $checked = $manage($id, "proxyServerChecks", [
+                    'secret' => $secret,
+                    'address' => $remoteServer['address'],
+                    'expectedAddress' => $view['remote'][$id]['address'],
+                    'serverIp' => array_key_exists($id, $serverIps) ? $serverIps[$id] : "",
+                    'reached' => $remoteServer['reached']
+                ]);
+                if(empty($checked['success']) || !is_array($checked['server'] ?? null)){
+                    $result['checks']['servers'][$id] = $base + ['state' => "unknown", 'checks' => [['ok' => false, 'level' => "warning", 'text' => "It couldn't be checked: " . ($checked['error'] ?? "no answer"), 'fix' => null]]];
+                    continue;
+                }
+                $result['checks']['servers'][$id] = $checked['server'] + ['proxyName' => $remoteServer['proxyName'], 'node' => $pc];
+            }
+            unset($result['checks']['remote']);
+            return $result;
+        }
+
+        // proxyFix
+        $serverIps = self::nodeProxyServerIps($view);
+        $serverId = is_string($extra['server'] ?? null) ? $extra['server'] : "";
+        $pc = $serverId === "" ? $proxyPc : ($view['pcOf'][$serverId] ?? $proxyPc);
+        if($pc === $proxyPc){
+            $extra['serverIps'] = $onProxyPc($serverIps);
+            return $manage($proxyId, "proxyFix", $extra);
+        }
+        if(!($view['remote'][$serverId]['reachable'] ?? false)){
+            return ['success' => false, 'error' => $pc . " can't be reached", 'restart' => null];
+        }
+        $context = $manage($proxyId, "proxyContext", ['remote' => $extra['remote']]);
+        if(empty($context['success'])){
+            return ['success' => false, 'error' => $context['error'] ?? "The proxy couldn't be read", 'restart' => null];
+        }
+        if(!in_array($serverId, array_map('strval', array_filter($context['routes']['serverIds'] ?? [])), true)){
+            return ['success' => false, 'error' => "Server " . $serverId . " isn't behind this proxy", 'restart' => null];
+        }
+        return $manage($serverId, "proxyServerFix", [
+            'fix' => is_string($extra['fix'] ?? null) ? $extra['fix'] : "",
+            'secret' => $context['secret'] ?? null,
+            'serverIp' => is_string($serverIps[$serverId] ?? null) ? $serverIps[$serverId] : ""
+        ]);
+    }
+    /**
+     * Gives proxies on other PCs a server's new port.
+     *
+     * @return array The ids of the proxies that were changed.
+     */
+    private static function nodeProxyPortChanged(string $id):array{
+        $pcs = self::nodeProxyBackends();
+        $serverPc = null;
+        foreach($pcs as $pc => $servers){
+            if(is_array($servers) && isset($servers[$id])){
+                $serverPc = (string) $pc;
+                break;
+            }
+        }
+        $updated = [];
+        foreach($pcs as $pc => $servers){
+            foreach(is_array($servers) ? $servers : [] as $proxyId => $server){
+                if(!empty($server['proxy']) && (string) $pc !== $serverPc && in_array($id, $server['uses'] ?? [], true)){
+                    $result = self::nodeProxy((string) $proxyId, "proxyFix", ['fix' => "proxyAddresses"]);
+                    if(!empty($result['success'])){
+                        $updated[] = (string) $proxyId;
+                    }
+                    else{
+                        mklog(2, "Failed to give proxy " . $proxyId . " the new port of server " . $id . ": " . ($result['error'] ?? ""));
+                    }
+                }
+            }
+        }
+        return $updated;
+    }
+    /**
+     * Creates a server on this PC or a node, with an id no other PC uses.
+     *
+     * @param string $nodeName The node, "" for this PC.
+     * @return string|false The new server's id, or false on failure.
+     */
+    public static function createServerOn(string $nodeName, array $version=[], array $serverData=[]):string|false{
+        if($nodeName !== "" && !isset(self::nodes()[$nodeName])){
+            mklog(2, "There is no PC called " . $nodeName);
+            return false;
+        }
+        // Every PC's servers are checked first, so the map knows every id in use.
+        $states = self::nodes() === [] ? null : self::nodeMerge("getManagerStates", "manager_getServerStates", [false]);
+        $used = array_merge(array_map('strval', self::allServers() ?: []), array_keys(self::nodeServerMap()), is_array($states) ? array_map('strval', array_keys($states)) : []);
+        $id = null;
+        for($number = 1; $number <= 999; $number++){
+            $candidate = str_pad((string) $number, 3, "0", STR_PAD_LEFT);
+            if(!in_array($candidate, $used, true)){
+                $id = $candidate;
+                break;
+            }
+        }
+        if($id === null){
+            mklog(2, "Every server id (001 to 999) is in use");
+            return false;
+        }
+
+        if($nodeName === ""){
+            return self::createServer($version, $serverData, $id);
+        }
+        $result = self::nodeForward($nodeName, "createServer", [$version, $serverData, $id]);
+        if(!$result['success'] || !is_string($result['result'])){
+            mklog(2, "Failed to create the server on " . $nodeName . ($result['error'] !== "" ? ": " . $result['error'] : ""));
+            return false;
+        }
+        $map = self::nodeServerMap();
+        $map[$result['result']] = ['node' => $nodeName];
+        self::nodeSaveServerMap($map);
+        return $result['result'];
+    }
+
+    /**
+     * What a PC tells the main PC about itself.
+     * @internal
+     */
+    public static function nodeHello():array{
+        $info = json::readFile('packages/mcservers/information.json');
+        $communicatorServer = json::readFile('packages/communicator_server/information.json');
+        return [
+            'mcservers' => is_array($info) ? (string) ($info['version'] ?? "") : "",
+            'communicatorServer' => is_array($communicatorServer) ? (string) ($communicatorServer['version'] ?? "") : "",
+            'name' => class_exists('communicator') ? communicator::getName() : "",
+            'os' => PHP_OS_FAMILY,
+            'servers' => array_map('strval', self::allServers() ?: [])
+        ];
+    }
+    /**
+     * The PCs, starting with this one, and whether each can be reached.
+     *
+     * @return array A list of ['name' ("" for this PC), 'label', 'address', 'port', 'reachable', 'error', 'mcservers' (version), 'os', 'servers' (count)].
+     */
+    public static function listNodes():array{
+        $self = self::nodeHello();
+        $list = [[
+            'name' => "",
+            'label' => "This PC (" . $self['name'] . ")",
+            'address' => "",
+            'port' => null,
+            'reachable' => true,
+            'error' => "",
+            'mcservers' => $self['mcservers'],
+            'os' => $self['os'],
+            'servers' => count($self['servers'])
+        ]];
+        foreach(self::nodes() as $nodeName => $node){
+            unset(self::$nodeStatus[$nodeName]);
+            $result = self::nodeForward((string) $nodeName, "nodeHello", []);
+            $hello = $result['success'] && is_array($result['result']) ? $result['result'] : null;
+            $list[] = [
+                'name' => (string) $nodeName,
+                'label' => (string) $nodeName,
+                'address' => (string) $node['address'],
+                'port' => (int) $node['port'],
+                'reachable' => $hello !== null,
+                'error' => $hello === null ? $result['error'] : "",
+                'mcservers' => $hello['mcservers'] ?? null,
+                'os' => $hello['os'] ?? null,
+                'servers' => $hello !== null ? count((array) ($hello['servers'] ?? [])) : count(array_filter(self::nodeServerMap(), fn($known) => ($known['node'] ?? null) === $nodeName))
+            ];
+        }
+        return $list;
+    }
+    /**
+     * Adds a node, or changes one with the same name. It must be reachable with the password given, and its servers can't use ids another PC uses.
+     *
+     * @param string $password The node's communicator password as typed, "" to keep the saved one when changing a node.
+     * @return array ['success' => bool, 'error' => string, 'servers' => the ids of its servers].
+     */
+    public static function saveNode(string $nodeName, string $address, int $port, string $password):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'servers' => []];
+        $nodeName = strtolower(trim($nodeName));
+        $address = trim($address);
+        if(preg_match('/^[a-z0-9][a-z0-9_-]{0,31}$/', $nodeName) !== 1){
+            return $fail("The name must be 1 to 32 letters, numbers, - or _");
+        }
+        if($address === "" || preg_match('/^[A-Za-z0-9.-]+$/', $address) !== 1){
+            return $fail("The address must be an IP address or a computer name");
+        }
+        if($port < 1 || $port > 65535){
+            return $fail("The port must be from 1 to 65535");
+        }
+        $nodes = self::nodes();
+        if($password === ""){
+            if(!isset($nodes[$nodeName])){
+                return $fail("Enter the communicator password of " . $nodeName);
+            }
+            $encoded = (string) $nodes[$nodeName]['password'];
+        }
+        else{
+            $encoded = base64_encode($password);
+        }
+        $node = ['address' => $address, 'port' => $port, 'password' => $encoded];
+
+        unset(self::$nodeStatus[$nodeName]);
+        $result = self::nodeForward($nodeName, "nodeHello", [], $node);
+        if(!$result['success'] || !is_array($result['result'])){
+            return $fail($result['error']);
+        }
+        $hello = $result['result'];
+        $servers = array_map('strval', (array) ($hello['servers'] ?? []));
+
+        // Ids must be unique across every PC.
+        $taken = [];
+        foreach($servers as $id){
+            $owner = in_array($id, array_map('strval', self::allServers() ?: []), true) ? "this PC" : null;
+            $known = self::nodeServerMap()[$id]['node'] ?? null;
+            if($owner === null && is_string($known) && $known !== $nodeName){
+                $owner = $known;
+            }
+            if($owner !== null){
+                $taken[] = $id . " (also on " . $owner . ")";
+            }
+        }
+        if($taken !== []){
+            return $fail("Its servers use ids another PC already uses: " . implode(", ", $taken) . ". Change those first");
+        }
+
+        $nodes[$nodeName] = $node;
+        if(!settings::set('nodes', $nodes, true)){
+            return $fail("Failed to save the PC");
+        }
+        $map = self::nodeServerMap();
+        foreach($servers as $id){
+            $map[$id] = ($map[$id] ?? []) + ['node' => $nodeName];
+        }
+        self::nodeSaveServerMap($map);
+        mklog(1, "Saved PC " . $nodeName . " (" . $address . ":" . $port . ") with " . count($servers) . " servers");
+        return ['success' => true, 'error' => "", 'servers' => $servers];
+    }
+    /**
+     * Removes a node. Its servers carry on running there, but aren't shown or managed from here any more.
+     */
+    public static function removeNode(string $nodeName):bool{
+        $nodes = self::nodes();
+        if(!isset($nodes[$nodeName])){
+            return false;
+        }
+        unset($nodes[$nodeName]);
+        if(!settings::set('nodes', $nodes, true)){
+            return false;
+        }
+        self::nodeSaveServerMap(array_filter(self::nodeServerMap(), fn($known) => ($known['node'] ?? null) !== $nodeName));
+        unset(self::$nodeStatus[$nodeName]);
+        mklog(1, "Removed PC " . $nodeName);
+        return true;
+    }
+
+    /**
+     * File browsing on any PC, for the website's file viewer.
+     *
+     * @param string $nodeName The node, "" for this PC.
+     * @param string $operation "list", "read" or "write".
+     * @return mixed For list: a list of ['isDir', 'path', 'modified', 'size' (text), 'isBinary'], or null if it isn't a folder.
+     *               For read: ['isFile' => bool, 'contents' => string or null]. For write: bool.
+     */
+    public static function nodeFiles(string $nodeName, string $operation, string $path, ?string $contents=null):mixed{
+        if($nodeName === ""){
+            return self::nodeFilesLocal($operation, $path, $contents);
+        }
+        $result = self::nodeForward($nodeName, "nodeFiles", [$operation, $path, $contents]);
+        return $result['success'] ? $result['result'] : null;
+    }
+    /**
+     * @internal
+     */
+    public static function nodeFilesLocal(string $operation, string $path, ?string $contents=null):mixed{
+        if($operation === "read"){
+            if(!is_file($path)){
+                return ['isFile' => false, 'contents' => null];
+            }
+            $text = @file_get_contents($path);
+            return ['isFile' => true, 'contents' => is_string($text) ? $text : null];
+        }
+        if($operation === "write"){
+            return is_string($contents) && @file_put_contents($path, $contents) !== false;
+        }
+        if(!is_dir($path)){
+            return null;
+        }
+        $list = [];
+        foreach(scandir($path) ?: [] as $name){
+            if($name === "." || $name === ".."){
+                continue;
+            }
+            $file = rtrim($path, "\\/") . DIRECTORY_SEPARATOR . $name;
+            $isDir = is_dir($file);
+            $isBinary = false;
+            if(!$isDir){
+                $handle = @fopen($file, "rb");
+                $isBinary = $handle === false || str_contains((string) fread($handle, 1024), "\0");
+                if($handle !== false){
+                    fclose($handle);
+                }
+            }
+            $list[] = [
+                'isDir' => $isDir,
+                'path' => $file,
+                'modified' => (int) @filemtime($file),
+                'size' => $isDir ? "" : files::formatBytes((int) @filesize($file)),
+                'isBinary' => $isBinary
+            ];
+        }
+        return $list;
+    }
+
+    //Moving servers
+    /*
+     * A stopped server can be moved to another PC (see Nodes). The main PC starts a background PHP-CLI process (moveWorker()) that copies the
+     * server's files in pieces of up to 1 MB through the communicators. Each piece is a short request, so every PC keeps answering while a server moves.
+     * The PC the server is on won't start it while it moves (a lock file in its folder), and the main PC won't change it.
+     * Once copied, the server is moved out of the way on its old PC and put in place on its new one, then deleted from its old PC. Its backups stay on its old PC.
+     * Its automatic backup state (when it was last due, whether it was used since) goes with it, so it isn't due a backup straight away.
+     * Proxies that use it, or that it is, are given its new address once it has moved.
+     */
+    private const MOVE_LOCK_FILE = "mcservers-moving.json";
+    // communicator::send copies what is left of a message for every 8 KB it sends, which gets slow for messages of several MB, so pieces are kept to 1 MB.
+    private const MOVE_PIECE_BYTES = 1048576;
+    private const MOVE_DONE_STATES = ["done", "failed"];
+
+    /**
+     * Starts moving a stopped server to another PC. Only the main PC moves servers, one at a time.
+     *
+     * @param string $id The server.
+     * @param string $to The PC to move it to, "" for the main PC.
+     * @return array ['success' => bool, 'error' => string, 'token' => the move's id].
+     */
+    public static function moveServer(string $id, string $to):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'token' => null];
+        if(self::nodes() === []){
+            return $fail("There are no other PCs, add one on the Nodes page first");
+        }
+        if(preg_match('/^\d{3}$/', $id) !== 1){
+            return $fail("Invalid server id");
+        }
+        if($to !== "" && !isset(self::nodes()[$to])){
+            return $fail("There is no PC called " . $to);
+        }
+        foreach(self::moveBusyJobs() as $job){
+            return $fail("Server " . $job['id'] . " is being moved, one server is moved at a time");
+        }
+
+        $pcs = self::nodeProxyBackends();
+        $from = null;
+        foreach($pcs as $pc => $servers){
+            if(is_array($servers) && isset($servers[$id])){
+                $from = (string) $pc;
+                break;
+            }
+        }
+        if($from === null){
+            return $fail("Server " . $id . " wasn't found on any PC that can be reached");
+        }
+        if($from === $to){
+            return $fail("Server " . $id . " is already on " . self::pcLabel($to));
+        }
+        if(!is_array($pcs[$to] ?? null)){
+            return $fail(ucfirst(self::pcLabel($to)) . " can't be reached");
+        }
+        // Both PCs need to know how to move servers, and the one receiving it a communicator_server that doesn't keep every piece in memory.
+        foreach([$from, $to] as $pc){
+            $hello = $pc === "" ? self::nodeHello() : (self::nodeForward($pc, "nodeHello", [])['result'] ?? null);
+            if(!is_array($hello) || version_compare((string) ($hello['mcservers'] ?? "0"), "1.33.0", "<")){
+                return $fail(ucfirst(self::pcLabel($pc)) . " needs mcservers 1.33.0 or newer to move servers");
+            }
+            if($pc === $to && version_compare((string) ($hello['communicatorServer'] ?? "0"), "1.19.2", "<")){
+                return $fail(ucfirst(self::pcLabel($pc)) . " needs communicator_server 1.19.2 or newer to receive a server, older versions keep every piece of it in memory until PHP-CLI is restarted");
+            }
+        }
+        $port = (int) $pcs[$from][$id]['port'];
+        foreach($pcs[$to] as $otherId => $server){
+            if((int) ($server['port'] ?? 0) === $port){
+                return $fail("Server " . $otherId . " on " . self::pcLabel($to) . " uses port " . $port . " too, change one of their ports first");
+            }
+        }
+
+        $token = bin2hex(random_bytes(16));
+        $lock = self::moveCall($from, "moveLock", [$id, $token, $to]);
+        if(empty($lock['success'])){
+            return $fail((string) ($lock['error'] ?? "Server " . $id . " couldn't be got ready to move"));
+        }
+        $job = [
+            'token' => $token, 'id' => $id, 'name' => (string) ($lock['name'] ?? $id), 'from' => $from, 'to' => $to,
+            'state' => "starting", 'error' => "", 'warnings' => [],
+            'files' => 0, 'totalBytes' => 0, 'doneBytes' => 0, 'backups' => (int) ($lock['backups'] ?? 0), 'backupBytes' => (int) ($lock['backupBytes'] ?? 0),
+            'detached' => false, 'attached' => false, 'mainServer' => false,
+            'startedAt' => time(), 'updatedAt' => time(), 'finishedAt' => null
+        ];
+        if(!self::moveWriteJob($job) || !self::moveStartWorker($token)){
+            self::moveCall($from, "moveUnlock", [$id, $token]);
+            $job['state'] = "failed";
+            $job['error'] = "The moving process couldn't be started";
+            self::moveWriteJob($job);
+            return $fail($job['error']);
+        }
+        mklog(1, "Moving server " . $id . " from " . self::pcLabel($from) . " to " . self::pcLabel($to));
+        return ['success' => true, 'error' => "", 'token' => $token];
+    }
+    /**
+     * Moves that are going on or have finished, newest first.
+     *
+     * @param string $id Only the moves of this server, "" for all.
+     * @return array A list of moveJobSummary().
+     */
+    public static function moveStatus(string $id=""):array{
+        $jobs = [];
+        foreach(self::moveJobs() as $job){
+            if($id === "" || $job['id'] === $id){
+                $jobs[] = self::moveJobSummary($job);
+            }
+        }
+        return $jobs;
+    }
+    /**
+     * A move for showing it: ['token', 'id', 'name', 'from', 'to', 'fromLabel', 'toLabel', 'state', 'done' (finished, well or not), 'error', 'warnings',
+     * 'percent', 'doneBytes', 'totalBytes', 'files', 'backups', 'backupBytes', 'startedAt', 'finishedAt'].
+     * The states are starting, listing, copying, finishing, cleaning, moved (waiting for the main PC to update proxies), done, failing (putting it back) and failed.
+     */
+    private static function moveJobSummary(array $job):array{
+        $total = (int) ($job['totalBytes'] ?? 0);
+        $percent = match(true){
+            in_array($job['state'], ["moved", "done"], true) => 100,
+            in_array($job['state'], ["finishing", "cleaning"], true) => 99,
+            $total > 0 => (int) floor(min(98, 100 * (int) ($job['doneBytes'] ?? 0) / $total)),
+            default => 0
+        };
+        return [
+            'token' => $job['token'], 'id' => $job['id'], 'name' => $job['name'] ?? $job['id'],
+            'from' => $job['from'], 'to' => $job['to'], 'fromLabel' => self::pcLabel($job['from']), 'toLabel' => self::pcLabel($job['to']),
+            'state' => $job['state'], 'done' => in_array($job['state'], self::MOVE_DONE_STATES, true),
+            'error' => (string) ($job['error'] ?? ""), 'warnings' => $job['warnings'] ?? [],
+            'percent' => $percent, 'doneBytes' => (int) ($job['doneBytes'] ?? 0), 'totalBytes' => $total, 'files' => (int) ($job['files'] ?? 0),
+            'backups' => (int) ($job['backups'] ?? 0), 'backupBytes' => (int) ($job['backupBytes'] ?? 0),
+            'startedAt' => $job['startedAt'] ?? null, 'finishedAt' => $job['finishedAt'] ?? null
+        ];
+    }
+    private static function pcLabel(string $pc):string{
+        return $pc === "" ? "the main PC" : $pc;
+    }
+
+    // The moves, kept as files on the main PC so the moving process and the communicator can both read them.
+    private static function moveFolder(string ...$parts):string|false{
+        $serversDir = self::serverDir();
+        if(!is_string($serversDir) || !files::ensureFolder(self::joinPath($serversDir, "moving"))){
+            return false;
+        }
+        return self::joinPath($serversDir, "moving", ...$parts);
+    }
+    private static function validMoveToken(mixed $token):bool{
+        return is_string($token) && preg_match('/^[0-9a-f]{32}$/', $token) === 1;
+    }
+    private static function moveReadJob(string $token):?array{
+        $file = self::validMoveToken($token) ? self::moveFolder("jobs", $token . ".json") : false;
+        $job = is_string($file) && is_file($file) ? json_decode((string) @file_get_contents($file), true) : null;
+        return is_array($job) && isset($job['token'], $job['id'], $job['state']) ? $job : null;
+    }
+    private static function moveWriteJob(array $job):bool{
+        $folder = self::moveFolder("jobs");
+        if(!is_string($folder) || !files::ensureFolder($folder)){
+            return false;
+        }
+        $job['updatedAt'] = time();
+        return self::writeFileSafely(self::joinPath($folder, $job['token'] . ".json"), (string) json_encode($job, JSON_PRETTY_PRINT));
+    }
+    /**
+     * Every move this PC has started, newest first. Only the latest 20 finished ones are kept.
+     */
+    private static function moveJobs():array{
+        $folder = self::moveFolder("jobs");
+        $jobs = [];
+        foreach(is_string($folder) ? (glob(self::joinPath($folder, "*.json")) ?: []) : [] as $file){
+            $job = self::moveReadJob(basename($file, ".json"));
+            if($job !== null){
+                $jobs[] = $job;
+            }
+        }
+        usort($jobs, fn($a, $b) => ($b['startedAt'] ?? 0) <=> ($a['startedAt'] ?? 0));
+        $finished = 0;
+        foreach($jobs as $i => $job){
+            if(in_array($job['state'], self::MOVE_DONE_STATES, true) && ++$finished > 20){
+                @unlink(self::joinPath($folder, $job['token'] . ".json"));
+                unset($jobs[$i]);
+            }
+        }
+        return array_values($jobs);
+    }
+    /**
+     * The moves going on: server id => job.
+     */
+    private static function moveBusyJobs():array{
+        $busy = [];
+        foreach(self::moveJobs() as $job){
+            if(!in_array($job['state'], self::MOVE_DONE_STATES, true)){
+                $busy[(string) $job['id']] = $job;
+            }
+        }
+        return $busy;
+    }
+    /**
+     * What can be done with a server while it moves: looking at it.
+     */
+    private static function moveAllowedWhileMoving(string $action, array $args):bool{
+        if($action === "manage"){
+            return in_array($args[1] ?? null, ["getStats", "backupStatus", "proxyRoutes", "proxyChecks"], true);
+        }
+        return in_array($action, ["serverInfo", "serverDir", "commonSettings", "backupOverview", "whatIsTheStartCommand", "parseServerPropertiesFile", "listContents"], true);
+    }
+    /**
+     * Runs a move step on a PC ("" is the main PC). The moving process reaches the main PC through its communicator like any other,
+     * so the steps always run in a communicator, where the server manager is.
+     */
+    private static function moveCall(string $pc, string $action, array $args):array{
+        if($pc === "" && !self::$isMoveWorker){
+            $result = self::nodeLocal($action, $args);
+            return is_array($result) ? $result : ['success' => false, 'error' => $action . " failed"];
+        }
+        $node = null;
+        if($pc === ""){
+            $settings = class_exists('communicator_server') ? communicator_server::getSettings() : ['ip' => "127.0.0.1", 'port' => 8080];
+            $node = ['address' => in_array($settings['ip'], ["0.0.0.0", ""], true) ? "127.0.0.1" : $settings['ip'], 'port' => $settings['port'], 'password' => communicator::getPasswordEncoded()];
+        }
+        // A PC that didn't answer once is tried a few more times, as a move takes a while.
+        for($try = 1; ; $try++){
+            unset(self::$nodeStatus[$pc === "" ? "the main PC" : $pc]);
+            $forwarded = self::nodeForward($pc === "" ? "the main PC" : $pc, $action, $args, $node);
+            if($forwarded['success'] || $try >= 5 || !str_contains($forwarded['error'], "couldn't be reached")){
+                break;
+            }
+            sleep(3);
+        }
+        if(!$forwarded['success']){
+            return ['success' => false, 'error' => $forwarded['error']];
+        }
+        return is_array($forwarded['result']) ? $forwarded['result'] : ['success' => false, 'error' => $action . " failed on " . self::pcLabel($pc)];
+    }
+    private static function moveStartWorker(string $token):bool{
+        $null = self::nullDevice();
+        $process = @proc_open(
+            [PHP_BINARY, "cli.php", "command", "timetest mcservers::moveWorker('" . $token . "');", "no-loop", "true"],
+            [0 => ['file', $null, 'r'], 1 => ['file', $null, 'w'], 2 => ['file', $null, 'w']],
+            $pipes,
+            getcwd()
+        );
+        if(!is_resource($process)){
+            mklog(2, "Failed to start the process that moves servers");
+            return false;
+        }
+        self::$moveWorkerProcs[$token] = $process;
+        return true;
+    }
+    /**
+     * Checks on moves, run by the main PC's server manager: once a server has moved, its proxies are given its new address.
+     * A moving process that stopped part way is started again to put the server back, or to finish deleting its old files.
+     */
+    private static function moveTick():void{
+        // Servers partly copied here by moves that failed while this PC couldn't be reached, once nothing has been written to them for 6 hours.
+        $incoming = self::moveFolder("*-in");
+        foreach(is_string($incoming) ? (glob($incoming, GLOB_ONLYDIR) ?: []) : [] as $dir){
+            if(time() - (int) @filemtime($dir) > 21600 && self::deleteSome($dir, 1.0) === true){
+                mklog(1, "Deleted " . $dir . ", left by a move that didn't finish");
+            }
+        }
+        foreach(self::$moveWorkerProcs as $token => $process){
+            $status = is_resource($process) ? proc_get_status($process) : ['running' => false];
+            if(!$status['running']){
+                if(is_resource($process)){
+                    proc_close($process);
+                }
+                unset(self::$moveWorkerProcs[$token]);
+            }
+        }
+        foreach(self::moveJobs() as $job){
+            if(in_array($job['state'], self::MOVE_DONE_STATES, true)){
+                continue;
+            }
+            if($job['state'] === "moved"){
+                self::moveApply($job);
+                continue;
+            }
+            // The process stopped (or PHP-CLI was restarted) without finishing.
+            if(!isset(self::$moveWorkerProcs[$job['token']]) && time() - (int) ($job['updatedAt'] ?? 0) > 30){
+                if(($job['restarts'] ?? 0) >= 3){
+                    $job['state'] = "failed";
+                    $job['error'] = trim(($job['error'] ?? "") . " The moving process kept stopping, server " . $job['id'] . " may need checking on " . self::pcLabel($job['from']) . " and " . self::pcLabel($job['to']) . " (in the moving folder of its servers folder).");
+                    $job['finishedAt'] = time();
+                    self::moveWriteJob($job);
+                    continue;
+                }
+                $job['restarts'] = ($job['restarts'] ?? 0) + 1;
+                $job['recover'] = true;
+                if(!$job['attached'] && $job['state'] !== "failing"){
+                    $job['state'] = "failing";
+                    $job['error'] = "The moving process stopped part way";
+                }
+                self::moveWriteJob($job);
+                mklog(2, "The process moving server " . $job['id'] . " stopped part way, starting it again to " . ($job['attached'] ? "finish" : "put the server back"));
+                self::moveStartWorker($job['token']);
+            }
+        }
+    }
+    /**
+     * Once a server has moved: the map of which PC has which server follows, and its proxies are given its new address.
+     */
+    private static function moveApply(array $job):void{
+        self::nodeMerge("getManagerStates", "manager_getServerStates", [true]);
+        $job['warnings'] = array_merge($job['warnings'] ?? [], self::nodeAfterMove((string) $job['id']));
+        $job['state'] = "done";
+        $job['finishedAt'] = time();
+        self::moveWriteJob($job);
+        mklog(1, "Moved server " . $job['id'] . " from " . self::pcLabel($job['from']) . " to " . self::pcLabel($job['to']));
+    }
+    /**
+     * Gives proxies a moved server's new address: those that use it, or all its servers if it is a proxy. Its server-ip is set for where its proxies are.
+     *
+     * @return array Warnings about what couldn't be done.
+     */
+    private static function nodeAfterMove(string $id):array{
+        $warnings = [];
+        $pcs = self::nodeProxyBackends();
+        $proxies = [];
+        $isProxy = false;
+        $uses = [];
+        foreach($pcs as $pc => $servers){
+            if($servers === null){
+                $warnings[] = ucfirst(self::pcLabel((string) $pc)) . " can't be reached, so its proxies couldn't be given server " . $id . "'s new address";
+                continue;
+            }
+            foreach($servers as $serverId => $server){
+                if(empty($server['proxy'])){
+                    continue;
+                }
+                if((string) $serverId === $id){
+                    $isProxy = true;
+                    $uses = $server['uses'] ?? [];
+                    $proxies[] = $id;
+                }
+                elseif(in_array($id, $server['uses'] ?? [], true)){
+                    $proxies[] = (string) $serverId;
+                }
+            }
+        }
+        foreach($proxies as $proxyId){
+            $result = self::nodeProxy($proxyId, "proxyFix", ['fix' => "proxyAddresses"]);
+            if(empty($result['success'])){
+                $warnings[] = "Proxy " . $proxyId . " couldn't be given the new address" . ($isProxy && $proxyId === $id ? "es of its servers" : " of server " . $id) . ": " . ($result['error'] ?? "unknown error");
+            }
+        }
+        if($proxies !== []){
+            $serverIps = self::nodeProxyServerIps(self::nodeProxyView($id));
+            foreach(array_unique(array_merge($isProxy ? [] : [$id], $uses)) as $serverId){
+                if(!is_string($serverIps[$serverId] ?? null)){
+                    continue;
+                }
+                $result = self::nodeCallById("manage", [(string) $serverId, "proxySetServerIp", ['serverIp' => $serverIps[$serverId]]]);
+                if(empty($result['success'])){
+                    $warnings[] = "Server " . $serverId . "'s server-ip couldn't be set: " . ($result['error'] ?? "unknown error");
+                }
+            }
+        }
+        return $warnings;
+    }
+
+    /**
+     * The background process that moves a server, started by moveServer(). It copies the files from the old PC to the new one in pieces,
+     * then moves the server over and deletes it from the old PC. If anything fails before it is in place on the new PC, it is put back.
+     * @internal
+     */
+    public static function moveWorker(string $token):void{
+        self::$isMoveWorker = true;
+        $job = self::moveReadJob($token);
+        if($job === null){
+            mklog(2, "There is no move " . $token);
+            return;
+        }
+        $save = function(array $changes) use (&$job):void{
+            $job = array_merge($job, $changes);
+            self::moveWriteJob($job);
+        };
+        $id = (string) $job['id'];
+        $from = (string) $job['from'];
+        $to = (string) $job['to'];
+        $step = function(string $pc, string $action, array $args):array{
+            $result = self::moveCall($pc, $action, $args);
+            if(empty($result['success'])){
+                throw new RuntimeException((string) ($result['error'] ?? $action . " failed"));
+            }
+            return $result;
+        };
+
+        try{
+            if(!empty($job['recover']) && $job['state'] === "failing"){
+                throw new RuntimeException((string) $job['error']);
+            }
+            if(!$job['attached']){
+                $save(['state' => "listing"]);
+                $list = $step($from, "moveList", [$id, $token]);
+                $files = is_array($list['files'] ?? null) ? $list['files'] : [];
+                $total = array_sum(array_map(fn($file) => (int) $file[1], $files));
+                $save(['state' => "copying", 'files' => count($files), 'totalBytes' => $total, 'doneBytes' => 0]);
+                $step($to, "moveBegin", [$id, $token, $list['dirs'] ?? [], $total]);
+
+                // Pieces of files, together up to 1 MB a request, so small files go many at a time.
+                $done = 0;
+                $lastSave = microtime(true);
+                $batch = [];
+                $batchBytes = 0;
+                $send = function() use (&$batch, &$batchBytes, &$done, &$lastSave, $step, $save, $from, $to, $id, $token):void{
+                    if($batch === []){
+                        return;
+                    }
+                    $read = $step($from, "moveRead", [$id, $token, array_map(fn($piece) => [$piece[0], $piece[1], $piece[2]], $batch)]);
+                    $items = [];
+                    foreach($batch as $i => $piece){
+                        $data = $read['pieces'][$i] ?? null;
+                        if(!is_array($data)){
+                            throw new RuntimeException("Part of " . $piece[0] . " wasn't read");
+                        }
+                        $items[] = [$piece[0], $piece[1], $data[0], $data[1], $piece[3], $piece[4]];
+                    }
+                    $step($to, "moveWrite", [$id, $token, $items]);
+                    $done += $batchBytes;
+                    $batch = [];
+                    $batchBytes = 0;
+                    if(microtime(true) - $lastSave >= 1){
+                        $lastSave = microtime(true);
+                        $save(['doneBytes' => $done]);
+                    }
+                };
+                foreach($files as $file){
+                    [$path, $size, $mtime] = [(string) $file[0], (int) $file[1], (int) $file[2]];
+                    $offset = 0;
+                    do{
+                        $length = min(self::MOVE_PIECE_BYTES, $size - $offset);
+                        if($batch !== [] && ($batchBytes + $length > self::MOVE_PIECE_BYTES || count($batch) >= 500)){
+                            $send();
+                        }
+                        $batch[] = [$path, $offset, $length, $size, $mtime];
+                        $batchBytes += $length;
+                        $offset += $length;
+                    } while($offset < $size);
+                }
+                $send();
+
+                $save(['state' => "finishing", 'doneBytes' => $total]);
+                if(!$job['detached']){
+                    $detached = $step($from, "moveDetach", [$id, $token]);
+                    $save(['detached' => true, 'mainServer' => (bool) ($detached['mainServer'] ?? false)]);
+                }
+                $step($to, "moveAttach", [$id, $token, count($files), $total, $list['backupState'] ?? null, (bool) $job['mainServer']]);
+                $save(['attached' => true]);
+            }
+
+            // It is on its new PC now, so deleting it from the old one can only leave files behind.
+            $save(['state' => "cleaning"]);
+            $warning = null;
+            for($i = 0; $i < 2000; $i++){
+                $cleaned = self::moveCall($from, "moveCleanup", [$id, $token]);
+                if(empty($cleaned['success'])){
+                    $warning = "Its old files on " . self::pcLabel($from) . " couldn't all be deleted: " . ($cleaned['error'] ?? "unknown error");
+                    break;
+                }
+                if(!empty($cleaned['done'])){
+                    break;
+                }
+            }
+            $save(['state' => "moved", 'warnings' => array_merge($job['warnings'], $warning === null ? [] : [$warning])]);
+        }
+        catch(Throwable $e){
+            $error = $e->getMessage();
+            mklog(2, "Moving server " . $id . " failed: " . $error);
+            $save(['state' => "failing", 'error' => $error]);
+            $warnings = $job['warnings'];
+            // Also tried when it isn't known to have been moved out of the way, in case that happened just before the process stopped.
+            $back = self::moveCall($from, "moveReattach", [$id, $token, (bool) $job['mainServer']]);
+            if(!empty($back['success'])){
+                $save(['detached' => false]);
+            }
+            elseif($job['detached']){
+                $warnings[] = "Server " . $id . " couldn't be put back on " . self::pcLabel($from) . ": " . ($back['error'] ?? "unknown error") . ". Its files are in the moving folder of its servers folder there";
+            }
+            for($i = 0; $i < 2000; $i++){
+                $aborted = self::moveCall($to, "moveAbort", [$id, $token]);
+                if(empty($aborted['success']) || !empty($aborted['done'])){
+                    if(empty($aborted['success'])){
+                        $warnings[] = "The files copied to " . self::pcLabel($to) . " couldn't all be deleted: " . ($aborted['error'] ?? "unknown error");
+                    }
+                    break;
+                }
+            }
+            if(!$job['detached']){
+                self::moveCall($from, "moveUnlock", [$id, $token]);
+            }
+            $save(['state' => "failed", 'error' => $error, 'warnings' => $warnings, 'finishedAt' => time()]);
+        }
+    }
+
+    // The steps on the PC a server moves from.
+    private static function moveLockInfo(string $id):?array{
+        $dir = self::serverDir($id);
+        $file = is_string($dir) ? self::joinPath($dir, self::MOVE_LOCK_FILE) : "";
+        $lock = $file !== "" && is_file($file) ? json_decode((string) @file_get_contents($file), true) : null;
+        return is_array($lock) ? $lock : null;
+    }
+    private static function moveLockMatches(string $id, string $token):bool{
+        return self::validMoveToken($token) && self::validateId($id, false) && (self::moveLockInfo($id)['token'] ?? null) === $token;
+    }
+    /**
+     * Gets a stopped server ready to move: it won't be started, backed up or changed until it has moved or is unlocked.
+     * @internal
+     */
+    public static function moveLock(string $id, string $token, string $to):array{
+        if(!self::validMoveToken($token) || !self::validateId($id, false)){
+            return ['success' => false, 'error' => "Server " . $id . " isn't on this PC"];
+        }
+        $lock = self::moveLockInfo($id);
+        if($lock !== null && ($lock['token'] ?? null) !== $token){
+            return ['success' => false, 'error' => "Server " . $id . " is already being moved"];
+        }
+        $state = self::$serverStats[$id]['state'] ?? "stopped";
+        if($state !== "stopped"){
+            return ['success' => false, 'error' => "Server " . $id . " is " . $state . ", it can only be moved while it is stopped"];
+        }
+        if(isset(self::$backupJobs[$id])){
+            return ['success' => false, 'error' => "Server " . $id . " has a backup waiting, it can be moved once that is done"];
+        }
+        if(network::ping("127.0.0.1", self::serverPort($id), 0.2)){
+            return ['success' => false, 'error' => "Something is answering on server " . $id . "'s port " . self::serverPort($id) . ", is it still running?"];
+        }
+        $file = self::joinPath((string) self::serverDir($id), self::MOVE_LOCK_FILE);
+        if(!self::writeFileSafely($file, (string) json_encode(['token' => $token, 'to' => $to, 'time' => time()]))){
+            return ['success' => false, 'error' => "Server " . $id . "'s folder couldn't be written to"];
+        }
+        $backups = self::listBackups($id) ?: [];
+        $info = self::serverInfo($id);
+        return ['success' => true, 'error' => "", 'name' => (string) ($info['name'] ?? $id), 'backups' => count($backups), 'backupBytes' => array_sum(array_column($backups, 'size'))];
+    }
+    /**
+     * @internal
+     */
+    public static function moveUnlock(string $id, string $token):array{
+        if(self::moveLockMatches($id, $token)){
+            @unlink(self::joinPath((string) self::serverDir($id), self::MOVE_LOCK_FILE));
+        }
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * The server's files and folders, its automatic backup state and whether it starts with PHP-CLI.
+     * @internal
+     */
+    public static function moveList(string $id, string $token):array{
+        if(!self::moveLockMatches($id, $token)){
+            return ['success' => false, 'error' => "Server " . $id . " isn't ready to move"];
+        }
+        $dir = (string) self::serverDir($id);
+        $files = [];
+        $dirs = [];
+        try{
+            $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
+            foreach($items as $item){
+                if($item->isLink()){
+                    continue;
+                }
+                $path = str_replace("\\", "/", substr($item->getPathname(), strlen($dir) + 1));
+                if($path === self::MOVE_LOCK_FILE){
+                    continue;
+                }
+                if($item->isDir()){
+                    $dirs[] = $path;
+                }
+                elseif($item->isFile()){
+                    $files[] = [$path, (int) $item->getSize(), (int) $item->getMTime()];
+                }
+            }
+        }
+        catch(Throwable $e){
+            return ['success' => false, 'error' => "Server " . $id . "'s files couldn't be listed: " . $e->getMessage()];
+        }
+        $mainServers = settings::read('mainServers');
+        return [
+            'success' => true, 'error' => "", 'files' => $files, 'dirs' => $dirs,
+            'backupState' => self::autoBackupState()[$id] ?? null,
+            'mainServer' => is_array($mainServers) && in_array($id, $mainServers)
+        ];
+    }
+    /**
+     * A file in a folder from a path sent with a move, or null if the path could reach outside it.
+     */
+    private static function movePath(string $base, mixed $path):?string{
+        if(!is_string($path) || $path === "" || str_contains($path, "\0")){
+            return null;
+        }
+        $parts = preg_split('#[/\\\\]#', $path);
+        foreach($parts as $part){
+            if($part === "" || $part === "." || $part === ".." || str_contains($part, ":")){
+                return null;
+            }
+        }
+        return self::joinPath($base, ...$parts);
+    }
+    /**
+     * Reads pieces of the server's files: items are [path, offset, length]. Returns 'pieces' => [[base64 data, md5]].
+     * @internal
+     */
+    public static function moveRead(string $id, string $token, array $items):array{
+        if(!self::moveLockMatches($id, $token)){
+            return ['success' => false, 'error' => "Server " . $id . " isn't ready to move"];
+        }
+        $dir = (string) self::serverDir($id);
+        $pieces = [];
+        foreach($items as $item){
+            [$path, $offset, $length] = is_array($item) ? array_pad(array_values($item), 3, null) : [null, null, null];
+            $file = self::movePath($dir, $path);
+            if($file === null || !is_int($offset) || !is_int($length) || $offset < 0 || $length < 0 || $length > self::MOVE_PIECE_BYTES){
+                return ['success' => false, 'error' => "A bad piece was asked for"];
+            }
+            $handle = @fopen($file, "rb");
+            if($handle === false){
+                return ['success' => false, 'error' => $path . " couldn't be read"];
+            }
+            $data = "";
+            if($length > 0 && fseek($handle, $offset) === 0){
+                while(strlen($data) < $length && !feof($handle)){
+                    $read = fread($handle, $length - strlen($data));
+                    if($read === false || $read === ""){
+                        break;
+                    }
+                    $data .= $read;
+                }
+            }
+            fclose($handle);
+            if(strlen($data) !== $length){
+                return ['success' => false, 'error' => $path . " changed while it was being copied"];
+            }
+            $pieces[] = [base64_encode($data), md5($data)];
+        }
+        return ['success' => true, 'error' => "", 'pieces' => $pieces];
+    }
+    /**
+     * Moves the copied server's folder out of the way, so this PC no longer has it. Returns whether it started with PHP-CLI (it no longer does here).
+     * @internal
+     */
+    public static function moveDetach(string $id, string $token):array{
+        if(!self::moveLockMatches($id, $token)){
+            return ['success' => false, 'error' => "Server " . $id . " isn't ready to move"];
+        }
+        if((self::$serverStats[$id]['state'] ?? "stopped") !== "stopped"){
+            return ['success' => false, 'error' => "Server " . $id . " isn't stopped"];
+        }
+        $out = self::moveFolder($token . "-out");
+        if(!is_string($out) || file_exists($out) || !@rename((string) self::serverDir($id), $out)){
+            return ['success' => false, 'error' => "Server " . $id . "'s folder couldn't be moved out of the way on " . self::thisPcName() . ", is a file in it open?"];
+        }
+        unset(self::$serverStats[$id], self::$localServerStats[$id], self::$serverPropertiesCache[$id], self::$consoleBuffers[$id]);
+
+        $mainServers = settings::read('mainServers');
+        $wasMain = is_array($mainServers) && in_array($id, $mainServers);
+        if($wasMain){
+            settings::set('mainServers', array_values(array_filter($mainServers, fn($mainId) => (string) $mainId !== $id)), true);
+        }
+        return ['success' => true, 'error' => "", 'mainServer' => $wasMain];
+    }
+    /**
+     * Puts a server back after moveDetach(), when it couldn't be put in place on its new PC.
+     * @internal
+     */
+    public static function moveReattach(string $id, string $token, bool $mainServer=false):array{
+        $out = self::validMoveToken($token) ? self::moveFolder($token . "-out") : false;
+        $serversDir = self::serverDir();
+        if(!is_string($out) || !is_dir($out) || !is_string($serversDir) || preg_match('/^\d{3}$/', $id) !== 1){
+            return ['success' => false, 'error' => "Its moved folder wasn't found"];
+        }
+        $target = self::joinPath($serversDir, $id);
+        if(file_exists($target) || !@rename($out, $target)){
+            return ['success' => false, 'error' => "Its folder couldn't be put back"];
+        }
+        @unlink(self::joinPath($target, self::MOVE_LOCK_FILE));
+        if($mainServer){
+            self::addMainServer($id);
+        }
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * Deletes a moved server's old folder, a bit at a time so the communicator keeps answering. Call it until 'done' is true.
+     * Its backups are kept here, so there are always backups of it somewhere. Its new PC makes its new ones.
+     * @internal
+     */
+    public static function moveCleanup(string $id, string $token):array{
+        $out = self::validMoveToken($token) ? self::moveFolder($token . "-out") : false;
+        if(!is_string($out) || preg_match('/^\d{3}$/', $id) !== 1){
+            return ['success' => false, 'error' => "Invalid move"];
+        }
+        $deleted = is_dir($out) ? self::deleteSome($out, 1.5) : true;
+        if($deleted === null){
+            return ['success' => false, 'error' => "Its old folder (" . $out . ") couldn't all be deleted, is a file in it open?"];
+        }
+        if($deleted === false){
+            return ['success' => true, 'error' => "", 'done' => false];
+        }
+        // Its automatic backup state went with it. The server might be on this PC again by now, if it was moved back, so it is only removed while it isn't.
+        $backupsPath = self::settingPath("backupsPath");
+        if(is_string($backupsPath) && !self::validateId($id, false)){
+            $file = self::joinPath($backupsPath, "autoBackups.json");
+            $state = is_file($file) ? json_decode((string) @file_get_contents($file), true) : null;
+            if(is_array($state) && array_key_exists($id, $state)){
+                unset($state[$id]);
+                json::writeFile($file, $state, true);
+            }
+        }
+        return ['success' => true, 'error' => "", 'done' => true];
+    }
+
+    // The steps on the PC a server moves to.
+    /**
+     * Gets ready to receive a server: a folder for it in the moving folder, with its folders.
+     * @internal
+     */
+    public static function moveBegin(string $id, string $token, array $dirs, int $totalBytes):array{
+        $serversDir = self::serverDir();
+        $in = self::validMoveToken($token) ? self::moveFolder($token . "-in") : false;
+        if(!is_string($in) || !is_string($serversDir) || preg_match('/^\d{3}$/', $id) !== 1){
+            return ['success' => false, 'error' => "Invalid move"];
+        }
+        if(file_exists(self::joinPath($serversDir, $id))){
+            return ['success' => false, 'error' => self::thisPcName() . " already has a server " . $id];
+        }
+        $free = @disk_free_space(dirname($in));
+        if(is_float($free) && $free < $totalBytes + 536870912){
+            return ['success' => false, 'error' => self::thisPcName() . " hasn't got enough free space: it needs " . self::bytesText($totalBytes + 536870912) . " and has " . self::bytesText((int) $free)];
+        }
+        if(!files::ensureFolder($in)){
+            return ['success' => false, 'error' => "A folder for it couldn't be made on " . self::thisPcName()];
+        }
+        foreach($dirs as $dir){
+            $path = self::movePath($in, $dir);
+            if($path === null || !files::ensureFolder($path)){
+                return ['success' => false, 'error' => "The folder " . (is_string($dir) ? $dir : "?") . " couldn't be made on " . self::thisPcName()];
+            }
+        }
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * Writes pieces of the server's files: items are [path, offset, base64 data, md5, the file's size, its modified time].
+     * @internal
+     */
+    public static function moveWrite(string $id, string $token, array $items):array{
+        $in = self::validMoveToken($token) ? self::moveFolder($token . "-in") : false;
+        if(!is_string($in) || !is_dir($in)){
+            return ['success' => false, 'error' => "The move hasn't begun on " . self::thisPcName()];
+        }
+        @touch($in); // Shows it is still being written to, see moveTick()
+        foreach($items as $item){
+            [$path, $offset, $encoded, $md5, $size, $mtime] = is_array($item) ? array_pad(array_values($item), 6, null) : array_fill(0, 6, null);
+            $file = self::movePath($in, $path);
+            $data = is_string($encoded) ? base64_decode($encoded, true) : false;
+            if($file === null || !is_int($offset) || $offset < 0 || !is_int($size) || $data === false){
+                return ['success' => false, 'error' => "A bad piece was sent"];
+            }
+            if(md5($data) !== $md5){
+                return ['success' => false, 'error' => "Part of " . $path . " was damaged on the way"];
+            }
+            if(!files::ensureFolder(dirname($file))){
+                return ['success' => false, 'error' => "The folder for " . $path . " couldn't be made on " . self::thisPcName()];
+            }
+            $handle = @fopen($file, "c+b");
+            if($handle === false){
+                return ['success' => false, 'error' => $path . " couldn't be written on " . self::thisPcName() . (str_contains(PHP_OS_FAMILY, "Windows") ? ", Windows may not allow its name" : "")];
+            }
+            $ok = ($offset > 0 || ftruncate($handle, 0)) && fseek($handle, $offset) === 0 && fwrite($handle, $data) === strlen($data);
+            fclose($handle);
+            if(!$ok){
+                return ['success' => false, 'error' => $path . " couldn't be written on " . self::thisPcName() . ", is its disk full?"];
+            }
+            if($offset + strlen($data) >= $size && is_int($mtime)){
+                @touch($file, $mtime);
+            }
+        }
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * Puts the received server in place, once every file has arrived, with its automatic backup state.
+     * @internal
+     */
+    public static function moveAttach(string $id, string $token, int $files, int $bytes, ?array $backupState, bool $mainServer):array{
+        $in = self::validMoveToken($token) ? self::moveFolder($token . "-in") : false;
+        $serversDir = self::serverDir();
+        if(!is_string($in) || !is_dir($in) || !is_string($serversDir) || preg_match('/^\d{3}$/', $id) !== 1){
+            return ['success' => false, 'error' => "The move hasn't begun on " . self::thisPcName()];
+        }
+        $gotFiles = 0;
+        $gotBytes = 0;
+        foreach(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($in, FilesystemIterator::SKIP_DOTS)) as $item){
+            if($item->isFile()){
+                $gotFiles++;
+                $gotBytes += (int) $item->getSize();
+            }
+        }
+        if($gotFiles !== $files || $gotBytes !== $bytes){
+            return ['success' => false, 'error' => "Only " . $gotFiles . " of " . $files . " files (" . self::bytesText($gotBytes) . " of " . self::bytesText($bytes) . ") arrived"];
+        }
+        $target = self::joinPath($serversDir, $id);
+        if(file_exists($target)){
+            return ['success' => false, 'error' => self::thisPcName() . " already has a server " . $id];
+        }
+        if(!@rename($in, $target)){
+            return ['success' => false, 'error' => "The server couldn't be put in place on " . self::thisPcName()];
+        }
+        unset(self::$serverStats[$id], self::$localServerStats[$id], self::$serverPropertiesCache[$id], self::$consoleBuffers[$id]);
+        foreach(is_array($backupState) ? $backupState : [] as $key => $value){
+            self::setAutoBackupState($id, (string) $key, $value);
+        }
+        if($mainServer){
+            self::addMainServer($id);
+        }
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * Deletes what a failed move copied here, a bit at a time. Call it until 'done' is true.
+     * @internal
+     */
+    public static function moveAbort(string $id, string $token):array{
+        $in = self::validMoveToken($token) ? self::moveFolder($token . "-in") : false;
+        if(!is_string($in)){
+            return ['success' => false, 'error' => "Invalid move"];
+        }
+        $deleted = is_dir($in) ? self::deleteSome($in, 1.5) : true;
+        if($deleted === null){
+            return ['success' => false, 'error' => "The copied files (" . $in . ") couldn't all be deleted"];
+        }
+        return ['success' => true, 'error' => "", 'done' => $deleted];
+    }
+    /**
+     * Deletes a folder for up to some seconds.
+     *
+     * @return bool|null True once it is gone, false if there is more to delete, null if something in it can't be deleted.
+     */
+    private static function deleteSome(string $dir, float $seconds):?bool{
+        $until = microtime(true) + $seconds;
+        try{
+            $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
+            foreach($items as $item){
+                $path = $item->getPathname();
+                if($item->isDir() && !$item->isLink()){
+                    @rmdir($path);
+                }
+                else{
+                    @unlink($path);
+                }
+                if(microtime(true) > $until){
+                    return false;
+                }
+            }
+        }
+        catch(Throwable $e){
+            mklog(2, "Failed to delete " . $dir . ": " . $e->getMessage());
+            return null;
+        }
+        @rmdir($dir);
+        return file_exists($dir) ? null : true;
+    }
+    private static function thisPcName():string{
+        return class_exists('communicator') && is_string(communicator::getName()) ? communicator::getName() : "this PC";
+    }
+    private static function bytesText(int $bytes):string{
+        return $bytes >= 1073741824 ? round($bytes / 1073741824, 1) . " GB" : round($bytes / 1048576) . " MB";
     }
 
     //Settings page
@@ -3934,8 +5793,10 @@ class mcservers{
      * - routes: a list of ['hostname', 'servers' (names, tried in order), 'server' (the first), 'backup' (the second or null)], from forced-hosts.
      * - try: the server names players with any other address are sent to, tried in order, [] if they are turned away.
      * - default: the first of try, or null.
+     *
+     * @param array $remote Servers on other PCs, see setProxyRoutes(), so their s<id> entries are known as those servers.
      */
-    public static function proxyRoutes(string $proxyId):array|false{
+    public static function proxyRoutes(string $proxyId, array $remote=[]):array|false{
         if(!self::validateId($proxyId, false) || !self::isProxy($proxyId)){
             return false;
         }
@@ -3965,7 +5826,7 @@ class mcservers{
 
         $serverIds = [];
         foreach($servers as $name => $address){
-            $serverIds[$name] = self::proxyServerId($proxyId, $name, $address);
+            $serverIds[$name] = self::proxyServerId($proxyId, $name, $address, $remote);
         }
 
         return [
@@ -3978,10 +5839,10 @@ class mcservers{
         ];
     }
     /**
-     * Which mcservers server a proxy's server entry is: "s044" is server 044, otherwise one on this computer with the same port.
+     * Which mcservers server a proxy's server entry is: "s044" is server 044 (on this PC or another), otherwise one on this computer with the same port.
      */
-    private static function proxyServerId(string $proxyId, string $name, string $address):?string{
-        if(preg_match('/^s(\d{3})$/', $name, $m) === 1 && $m[1] !== $proxyId && self::validateId($m[1], false)){
+    private static function proxyServerId(string $proxyId, string $name, string $address, array $remote=[]):?string{
+        if(preg_match('/^s(\d{3})$/', $name, $m) === 1 && $m[1] !== $proxyId && (self::validateId($m[1], false) || isset($remote[$m[1]]))){
             return $m[1];
         }
         if(preg_match('/^(127\.0\.0\.1|localhost|\[::1\]):(\d+)$/', $address, $m) === 1){
@@ -4005,24 +5866,45 @@ class mcservers{
      *                      ['hostname', 'server', 'backup'] is also accepted, the same as 'servers' => [server, backup].
      * @param array|string|null $default The servers players connecting with any other address go to, tried in order. [] or null turns them away.
      * @param array $keep Names of servers already in velocity.toml that no route uses, to keep (players can still reach them with /server).
-     * @return array ['success' => bool, 'error' => string, 'serverIpChanged' => [ids of servers whose server-ip was set]].
+     * @param array $remote Servers on other PCs the routes can use, given by the main PC: id => ['node', 'address' (host:port the proxy reaches it at,
+     *                      null if its PC can't be reached, to keep the address velocity.toml has), 'proxy' (bool), 'whitelist' (bool)].
+     *                      Their server-ip is set by the main PC, on their own PC.
+     * @param array $serverIps The server-ip for servers on this PC that the routes use: "127.0.0.1" (the default) when only proxies on this PC use them,
+     *                         "" when a proxy on another PC uses them too, null to leave it as it is.
+     * @return array ['success' => bool, 'error' => string, 'serverIpChanged' => [ids of servers whose server-ip was set], 'usedIds' => [ids of the servers the proxy now uses]].
      */
-    public static function setProxyRoutes(string $proxyId, array $routes, array|string|null $default, array $keep=[]):array{
-        $current = self::proxyRoutes($proxyId);
+    public static function setProxyRoutes(string $proxyId, array $routes, array|string|null $default, array $keep=[], array $remote=[], array $serverIps=[]):array{
+        $current = self::proxyRoutes($proxyId, $remote);
         if($current === false){
             return ['success' => false, 'error' => "velocity.toml couldn't be read, start the proxy once to make it"];
         }
 
         $serversOut = [];
         $usedIds = [];
-        $resolve = function(string $ref) use (&$serversOut, &$usedIds, $current, $proxyId):?string{
+        $resolve = function(string $ref) use (&$serversOut, &$usedIds, $current, $proxyId, $remote):?string{
             $ref = trim($ref);
             if(preg_match('/^\d{3}$/', $ref) === 1){
-                if($ref === $proxyId || !self::validateId($ref, false) || self::isProxy($ref)){
+                if($ref === $proxyId){
                     return null;
                 }
                 $name = "s" . $ref;
-                $serversOut[$name] = "127.0.0.1:" . self::serverPort($ref);
+                if(self::validateId($ref, false)){
+                    if(self::isProxy($ref)){
+                        return null;
+                    }
+                    $serversOut[$name] = "127.0.0.1:" . self::serverPort($ref);
+                }
+                elseif(isset($remote[$ref]) && empty($remote[$ref]['proxy'])){
+                    // On another PC: its address there, or the one velocity.toml already has if that PC can't be reached right now.
+                    $address = is_string($remote[$ref]['address'] ?? null) ? $remote[$ref]['address'] : ($current['servers'][$name] ?? null);
+                    if(!is_string($address)){
+                        return null;
+                    }
+                    $serversOut[$name] = $address;
+                }
+                else{
+                    return null;
+                }
                 $usedIds[$ref] = true;
                 return $name;
             }
@@ -4112,18 +5994,23 @@ class mcservers{
         }
 
         // Only reachable through the proxy, as servers behind it don't check players' accounts themselves.
+        // A server a proxy on another PC uses listens on the network instead, where the forwarding secret turns away players who connect to it directly.
         $changed = [];
         foreach(array_keys($usedIds) as $id){
             $id = (string) $id;
+            $ip = array_key_exists($id, $serverIps) ? $serverIps[$id] : "127.0.0.1";
+            if(!is_string($ip) || !self::validateId($id, false)){
+                continue;
+            }
             $properties = self::parseServerPropertiesFile($id);
-            if(is_array($properties) && ($properties['server-ip'] ?? "") !== "127.0.0.1"){
-                if(self::editServerPropertiesFile($id, ['server-ip' => '127.0.0.1'])){
+            if(is_array($properties) && ($properties['server-ip'] ?? "") !== $ip){
+                if(self::editServerPropertiesFile($id, ['server-ip' => $ip])){
                     $changed[] = $id;
                 }
             }
         }
 
-        return ['success' => true, 'error' => "", 'serverIpChanged' => $changed];
+        return ['success' => true, 'error' => "", 'serverIpChanged' => $changed, 'usedIds' => array_map('strval', array_keys($usedIds))];
     }
     /**
      * Repairs a velocity.toml whose [forced-hosts] were saved as nested tables by toml 1.0.0, which wrote "lobby.example.com" = [...] without its quotes
@@ -4241,6 +6128,45 @@ class mcservers{
         return true;
     }
     /**
+     * The servers on other PCs the main PC sent with a proxy action, see setProxyRoutes().
+     */
+    private static function proxyRemoteArg(mixed $extra):array{
+        $remote = is_array($extra) && is_array($extra['remote'] ?? null) ? $extra['remote'] : [];
+        return array_filter($remote, fn($server, $id) => preg_match('/^\d{3}$/', (string) $id) === 1 && is_array($server), ARRAY_FILTER_USE_BOTH);
+    }
+    /**
+     * This PC's servers, as the main PC needs them for proxies on any PC.
+     *
+     * @return array id => ['port', 'proxy' (bool), 'whitelist' (whether it is on), 'uses' (for proxies: the ids of the servers in its velocity.toml)].
+     */
+    public static function proxyBackends():array{
+        $backends = [];
+        foreach(self::allServers() ?: [] as $id){
+            $id = (string) $id;
+            $isProxy = self::isProxy($id);
+            $backend = ['port' => self::serverPort($id), 'proxy' => $isProxy, 'whitelist' => false, 'uses' => []];
+            if($isProxy){
+                $routes = self::proxyRoutes($id);
+                $uses = [];
+                foreach(is_array($routes) ? $routes['serverIds'] : [] as $name => $serverId){
+                    if($serverId !== null){
+                        $uses[] = (string) $serverId;
+                    }
+                    elseif(preg_match('/^s(\d{3})$/', (string) $name, $m) === 1 && $m[1] !== $id){
+                        $uses[] = $m[1]; // On another PC
+                    }
+                }
+                $backend['uses'] = array_values(array_unique($uses));
+            }
+            else{
+                $whitelist = self::whitelistInfo($id);
+                $backend['whitelist'] = is_array($whitelist) && $whitelist['enabled'] === true;
+            }
+            $backends[$id] = $backend;
+        }
+        return $backends;
+    }
+    /**
      * The proxy's modern forwarding secret, which servers behind it need too, or null if it hasn't got one.
      */
     private static function proxySecret(string $proxyId):?string{
@@ -4258,18 +6184,22 @@ class mcservers{
      *
      * @param string $proxyId The proxy's server id.
      * @param array $startSettings Server id => proxyRelevantSettings() from when it started, for servers that are running, to spot changes that need a restart.
-     * @return array|false False if it isn't a proxy, otherwise ['proxy' => checks, 'servers' => [id => ['name', 'type', 'checks']]].
-     *                     Each check is ['ok' => bool, 'level' => "error" or "warning", 'text' => ..., 'fix' => fix name or null].
+     * @param array $remote Servers on other PCs, see setProxyRoutes(). They are checked on their own PC by the main PC (see nodeProxy()),
+     *                      here it is only checked whether this PC can connect to them.
+     * @param array $serverIps The server-ip each server on this PC should have, see setProxyRoutes().
+     * @return array|false False if it isn't a proxy, otherwise ['proxy' => checks, 'servers' => [id => ['name', 'type', 'proxyName', 'checks']],
+     *                     'remote' => [id => ['proxyName', 'address', 'reached' (whether this PC could connect to it, null if the address couldn't be read)]]].
+     *                     Each check is ['ok' => bool, 'level' => "error", "warning" or "info", 'text' => ..., 'fix' => fix name or null].
      */
-    public static function proxyChecks(string $proxyId, array $startSettings=[]):array|false{
+    public static function proxyChecks(string $proxyId, array $startSettings=[], array $remote=[], array $serverIps=[]):array|false{
         if(!self::validateId($proxyId, false) || !self::isProxy($proxyId)){
             return false;
         }
         $check = fn(bool $ok, string $level, string $text, ?string $fix=null) => ['ok' => $ok, 'level' => $level, 'text' => $text, 'fix' => $ok ? null : $fix];
 
-        $routes = self::proxyRoutes($proxyId);
+        $routes = self::proxyRoutes($proxyId, $remote);
         if($routes === false){
-            return ['proxy' => [$check(false, "error", "velocity.toml couldn't be read, start the proxy once to make it")], 'servers' => []];
+            return ['proxy' => [$check(false, "error", "velocity.toml couldn't be read, start the proxy once to make it")], 'servers' => [], 'remote' => []];
         }
         $config = toml::parseFile(self::proxyFile($proxyId, "velocity.toml"));
         $secret = self::proxySecret($proxyId);
@@ -4282,9 +6212,15 @@ class mcservers{
         ];
 
         // A route where every server has a whitelist turns away players who aren't on any of them, rather than sending them somewhere open.
-        $whitelisted = function(string $name) use ($routes):bool{
+        $whitelisted = function(string $name) use ($routes, $remote):bool{
             $serverId = $routes['serverIds'][$name] ?? null;
-            $whitelist = $serverId === null ? false : self::whitelistInfo((string) $serverId);
+            if($serverId === null){
+                return false;
+            }
+            if(isset($remote[$serverId]) && !self::validateId((string) $serverId, false)){
+                return ($remote[$serverId]['whitelist'] ?? false) === true;
+            }
+            $whitelist = self::whitelistInfo((string) $serverId);
             return is_array($whitelist) && $whitelist['enabled'] === true;
         };
         $lists = [];
@@ -4309,85 +6245,148 @@ class mcservers{
         }
 
         $servers = [];
+        $remoteServers = [];
         foreach($ids as $id => $name){
             $id = (string) $id;
-            $info = self::serverInfo($id);
-            $type = (string) ($info['version']['type'] ?? "unknown");
-            $mcVersion = (string) ($info['version']['version'] ?? "");
-            $dir = self::serverDir($id);
-            $checks = [];
-
-            $port = self::serverPort($id);
-            $checks[] = $check($routes['servers'][$name] === "127.0.0.1:" . $port || $routes['servers'][$name] === "localhost:" . $port, "error", "The proxy has the right port for it (" . $port . ")", "proxyAddresses");
-            $checks[] = $check($port !== $proxyPort, "error", "It doesn't use the same port as the proxy");
-
-            if(($info['spec']['hasPropertiesFile'] ?? false) === true){
-                $properties = self::parseServerPropertiesFile($id);
-                if(!is_array($properties)){
-                    $checks[] = $check(false, "warning", "server.properties couldn't be read, start the server once to make it");
+            $address = (string) $routes['servers'][$name];
+            if(!self::validateId($id, false)){
+                $reached = null;
+                if(preg_match('/^\[?([^\[\]]+)\]?:(\d+)$/', $address, $m) === 1){
+                    $reached = network::ping($m[1], (int) $m[2], 0.5);
                 }
-                else{
-                    $checks[] = $check(($properties['online-mode'] ?? "") === "false", "error", "online-mode is off, the proxy checks players' accounts instead", "onlineMode");
-                    $checks[] = $check(($properties['server-ip'] ?? "") === "127.0.0.1", "warning", "Players can only join through the proxy (server-ip=127.0.0.1)", "serverIp");
-                }
+                $remoteServers[$id] = ['proxyName' => $name, 'address' => $address, 'reached' => $reached];
+                continue;
             }
-
-            if($type === "vanilla"){
-                $checks[] = $check(false, "error", "Vanilla servers can't be told who players are by the proxy, so everyone would join with an offline account. Use Paper, Purpur, NeoForge or Forge instead");
+            $result = self::proxyServerChecks($id, [
+                'secret' => $secret,
+                'address' => $address,
+                'expectedAddress' => "127.0.0.1:" . self::serverPort($id),
+                'proxyPort' => $proxyPort,
+                'serverIp' => array_key_exists($id, $serverIps) ? $serverIps[$id] : "127.0.0.1",
+                'startSettings' => $startSettings[$id] ?? null
+            ]);
+            if(is_array($result)){
+                $servers[$id] = $result + ['proxyName' => $name];
             }
-            elseif($type === "forge" || $type === "neoforge"){
-                if($type === "forge" && version_compare($mcVersion, "1.13", "<")){
-                    $checks[] = $check(false, "error", "Forge for Minecraft before 1.13 can't use modern forwarding");
-                }
-                else{
-                    $pcf = is_string($dir) ? (glob(self::joinPath($dir, "mods", "*")) ?: []) : [];
-                    $hasPcf = (bool) array_filter($pcf, fn($f) => preg_match('/proxy[-_ ]?compatible[-_ ]?forge/i', basename($f)) === 1 && str_ends_with(strtolower($f), ".jar"));
-                    $checks[] = $check($hasPcf, "error", "Proxy Compatible Forge is installed, which lets " . ($type === "neoforge" ? "NeoForge" : "Forge") . " accept players from Velocity", "installPcf");
-
-                    $pcfConfig = is_string($dir) ? self::joinPath($dir, "config", "proxy-compatible-forge.toml") : "";
-                    $pcf = is_file($pcfConfig) ? toml::parseFile($pcfConfig) : null;
-                    $pcfOk = is_array($pcf) && ($pcf['forwarding']['enabled'] ?? false) === true && strtoupper((string) ($pcf['forwarding']['mode'] ?? "")) === "MODERN";
-                    $checks[] = $check($pcfOk, "error", "Proxy Compatible Forge is set to modern forwarding", "pcfConfig");
-                    $checks[] = $check($secret !== null && is_array($pcf) && (string) ($pcf['forwarding']['secret'] ?? "") === $secret, "error", "Proxy Compatible Forge has the proxy's forwarding secret", "pcfConfig");
-                }
-            }
-            elseif($type === "paper" || $type === "purpur"){
-                $paperFile = is_string($dir) ? self::joinPath($dir, "config", "paper-global.yml") : "";
-                $paper = is_file($paperFile) ? yaml::parseFile($paperFile) : null;
-                if(!is_array($paper)){
-                    $checks[] = $check(false, "warning", "config/paper-global.yml couldn't be read, start the server once to make it");
-                }
-                else{
-                    $velocity = $paper['proxies']['velocity'] ?? [];
-                    $checks[] = $check(($velocity['enabled'] ?? false) === true && ($velocity['online-mode'] ?? false) === true, "error", "Velocity support is on in paper-global.yml", "paperVelocity");
-                    $checks[] = $check($secret !== null && (string) ($velocity['secret'] ?? "") === $secret, "error", "paper-global.yml has the proxy's forwarding secret", "paperVelocity");
-                }
-                // With BungeeCord forwarding on, Paper expects BungeeCord's data rather than Velocity's and turns players away
-                // ("If you wish to use IP forwarding, please enable it in your BungeeCord config as well!").
-                // Paper 26.x and newer don't have a spigot.yml, so there is only something to check on older servers.
-                $spigotFile = is_string($dir) ? self::joinPath($dir, "spigot.yml") : "";
-                $spigot = is_file($spigotFile) ? yaml::parseFile($spigotFile) : null;
-                if(is_file($spigotFile) && !is_array($spigot)){
-                    $checks[] = $check(false, "warning", "spigot.yml couldn't be read");
-                }
-                elseif(is_array($spigot)){
-                    $checks[] = $check(($spigot['settings']['bungeecord'] ?? false) !== true, "error", "BungeeCord forwarding is off in spigot.yml, as Velocity's is used instead", "spigotBungeecord");
-                }
-            }
-            else{
-                $checks[] = $check(false, "warning", "mcservers can't check " . $type . " servers, make sure it can accept Velocity's modern forwarding");
-            }
-
-            // Settings changed since a running server started, so it needs a restart to use them.
-            if(is_array($startSettings[$id] ?? null)){
-                $changed = self::proxyRelevantSettings($id) != $startSettings[$id];
-                $checks[] = $check(!$changed, "warning", $changed ? "Its settings changed since it started, restart it to use them" : "It's running with its current settings", "restart");
-            }
-
-            $servers[$id] = ['name' => (string) ($info['name'] ?? $id), 'proxyName' => $name, 'type' => $type, 'checks' => $checks];
         }
 
-        return ['proxy' => $proxyChecks, 'servers' => $servers];
+        return ['proxy' => $proxyChecks, 'servers' => $servers, 'remote' => $remoteServers];
+    }
+    /**
+     * Checks a server behind a proxy, on the PC the server is on, which needn't be the proxy's.
+     *
+     * @param string $id The server's id.
+     * @param array $context What it is checked against:
+     * - secret: the proxy's forwarding secret, null if it hasn't got one.
+     * - address: the address the proxy has for it in velocity.toml.
+     * - expectedAddress: the address it should have, such as "127.0.0.1:21044", or "192.168.1.20:21044" for a proxy on another PC. Null to not check it.
+     * - proxyPort: the proxy's port if the proxy is on this PC (it can't share it), null if it isn't.
+     * - serverIp: the server-ip it should have, see setProxyRoutes(). Null for either "127.0.0.1" or "", when that isn't known.
+     * - startSettings: proxyRelevantSettings() from when it started, if it is running.
+     * @return array|false ['name', 'type', 'checks'], false if it can't be read.
+     */
+    public static function proxyServerChecks(string $id, array $context):array|false{
+        $info = self::serverInfo($id);
+        if(!is_array($info)){
+            return false;
+        }
+        $check = fn(bool $ok, string $level, string $text, ?string $fix=null) => ['ok' => $ok, 'level' => $level, 'text' => $text, 'fix' => $ok ? null : $fix];
+        $secret = is_string($context['secret'] ?? null) && $context['secret'] !== "" ? $context['secret'] : null;
+        $type = (string) ($info['version']['type'] ?? "unknown");
+        $mcVersion = (string) ($info['version']['version'] ?? "");
+        $dir = self::serverDir($id);
+        $checks = [];
+
+        $port = self::serverPort($id);
+        $address = (string) ($context['address'] ?? "");
+        $expected = $context['expectedAddress'] ?? ("127.0.0.1:" . $port);
+        if(is_string($expected)){
+            if(str_starts_with($expected, "127.0.0.1:")){
+                $checks[] = $check($address === $expected || $address === "localhost:" . $port, "error", "The proxy has the right port for it (" . $port . ")", "proxyAddresses");
+            }
+            else{
+                $checks[] = $check($address === $expected, "error", "The proxy has the right address for it (" . $expected . ")", "proxyAddresses");
+            }
+        }
+        if(is_int($context['proxyPort'] ?? null)){
+            $checks[] = $check($port !== $context['proxyPort'], "error", "It doesn't use the same port as the proxy");
+        }
+
+        if(($info['spec']['hasPropertiesFile'] ?? false) === true){
+            $properties = self::parseServerPropertiesFile($id);
+            if(!is_array($properties)){
+                $checks[] = $check(false, "warning", "server.properties couldn't be read, start the server once to make it");
+            }
+            else{
+                $checks[] = $check(($properties['online-mode'] ?? "") === "false", "error", "online-mode is off, the proxy checks players' accounts instead", "onlineMode");
+                $serverIp = (string) ($properties['server-ip'] ?? "");
+                $wanted = array_key_exists('serverIp', $context) ? $context['serverIp'] : "127.0.0.1";
+                if($wanted === "127.0.0.1"){
+                    $checks[] = $check($serverIp === "127.0.0.1", "warning", "Players can only join through the proxy (server-ip=127.0.0.1)", "serverIp");
+                }
+                elseif($wanted === ""){
+                    // A proxy on another PC can't reach a server that only listens on 127.0.0.1.
+                    $checks[] = $check(!in_array($serverIp, ["127.0.0.1", "localhost", "::1"], true), "error", "The proxy's PC can reach it over the network (server-ip " . ($serverIp === "" ? "is blank" : "is " . $serverIp) . "), players who connect to it directly are turned away as they don't have the forwarding secret", "serverIp");
+                }
+                else{
+                    $checks[] = $check(in_array($serverIp, ["127.0.0.1", ""], true), "warning", "server-ip is 127.0.0.1, or blank for a proxy on another PC", "serverIp");
+                }
+            }
+        }
+
+        if($type === "vanilla"){
+            $checks[] = $check(false, "error", "Vanilla servers can't be told who players are by the proxy, so everyone would join with an offline account. Use Paper, Purpur, NeoForge or Forge instead");
+        }
+        elseif($type === "forge" || $type === "neoforge"){
+            if($type === "forge" && version_compare($mcVersion, "1.13", "<")){
+                $checks[] = $check(false, "error", "Forge for Minecraft before 1.13 can't use modern forwarding");
+            }
+            else{
+                $pcf = is_string($dir) ? (glob(self::joinPath($dir, "mods", "*")) ?: []) : [];
+                $hasPcf = (bool) array_filter($pcf, fn($f) => preg_match('/proxy[-_ ]?compatible[-_ ]?forge/i', basename($f)) === 1 && str_ends_with(strtolower($f), ".jar"));
+                $checks[] = $check($hasPcf, "error", "Proxy Compatible Forge is installed, which lets " . ($type === "neoforge" ? "NeoForge" : "Forge") . " accept players from Velocity", "installPcf");
+
+                $pcfConfig = is_string($dir) ? self::joinPath($dir, "config", "proxy-compatible-forge.toml") : "";
+                $pcf = is_file($pcfConfig) ? toml::parseFile($pcfConfig) : null;
+                $pcfOk = is_array($pcf) && ($pcf['forwarding']['enabled'] ?? false) === true && strtoupper((string) ($pcf['forwarding']['mode'] ?? "")) === "MODERN";
+                $checks[] = $check($pcfOk, "error", "Proxy Compatible Forge is set to modern forwarding", "pcfConfig");
+                $checks[] = $check($secret !== null && is_array($pcf) && (string) ($pcf['forwarding']['secret'] ?? "") === $secret, "error", "Proxy Compatible Forge has the proxy's forwarding secret", "pcfConfig");
+            }
+        }
+        elseif($type === "paper" || $type === "purpur"){
+            $paperFile = is_string($dir) ? self::joinPath($dir, "config", "paper-global.yml") : "";
+            $paper = is_file($paperFile) ? yaml::parseFile($paperFile) : null;
+            if(!is_array($paper)){
+                $checks[] = $check(false, "warning", "config/paper-global.yml couldn't be read, start the server once to make it");
+            }
+            else{
+                $velocity = $paper['proxies']['velocity'] ?? [];
+                $checks[] = $check(($velocity['enabled'] ?? false) === true && ($velocity['online-mode'] ?? false) === true, "error", "Velocity support is on in paper-global.yml", "paperVelocity");
+                $checks[] = $check($secret !== null && (string) ($velocity['secret'] ?? "") === $secret, "error", "paper-global.yml has the proxy's forwarding secret", "paperVelocity");
+            }
+            // With BungeeCord forwarding on, Paper expects BungeeCord's data rather than Velocity's and turns players away
+            // ("If you wish to use IP forwarding, please enable it in your BungeeCord config as well!").
+            // Paper 26.x and newer don't have a spigot.yml, so there is only something to check on older servers.
+            $spigotFile = is_string($dir) ? self::joinPath($dir, "spigot.yml") : "";
+            $spigot = is_file($spigotFile) ? yaml::parseFile($spigotFile) : null;
+            if(is_file($spigotFile) && !is_array($spigot)){
+                $checks[] = $check(false, "warning", "spigot.yml couldn't be read");
+            }
+            elseif(is_array($spigot)){
+                $checks[] = $check(($spigot['settings']['bungeecord'] ?? false) !== true, "error", "BungeeCord forwarding is off in spigot.yml, as Velocity's is used instead", "spigotBungeecord");
+            }
+        }
+        else{
+            $checks[] = $check(false, "warning", "mcservers can't check " . $type . " servers, make sure it can accept Velocity's modern forwarding");
+        }
+
+        // Settings changed since a running server started, so it needs a restart to use them.
+        if(is_array($context['startSettings'] ?? null)){
+            $changed = self::proxyRelevantSettings($id) != $context['startSettings'];
+            $checks[] = $check(!$changed, "warning", $changed ? "Its settings changed since it started, restart it to use them" : "It's running with its current settings", "restart");
+        }
+
+        return ['name' => (string) ($info['name'] ?? $id), 'type' => $type, 'checks' => $checks];
     }
     /**
      * The settings that matter for running behind a proxy, to tell whether they changed since a server started.
@@ -4428,14 +6427,16 @@ class mcservers{
      *
      * @param string $proxyId The proxy's server id.
      * @param string $fix The check's fix name.
-     * @param string|null $serverId The server behind the proxy it is for, null for the proxy's own.
+     * @param string|null $serverId The server behind the proxy it is for, null for the proxy's own. A server on another PC is fixed there by the main PC with proxyServerFix().
+     * @param array $remote Servers on other PCs, see setProxyRoutes().
+     * @param array $serverIps The server-ip each server on this PC should have, see setProxyRoutes().
      * @return array ['success' => bool, 'error' => string, 'restart' => the id of the server that needs restarting for it, or null].
      */
-    public static function proxyFix(string $proxyId, string $fix, ?string $serverId=null):array{
+    public static function proxyFix(string $proxyId, string $fix, ?string $serverId=null, array $remote=[], array $serverIps=[]):array{
         $fail = fn(string $error) => ['success' => false, 'error' => $error, 'restart' => null];
         $done = fn(?string $restart) => ['success' => true, 'error' => "", 'restart' => $restart];
 
-        $routes = self::proxyRoutes($proxyId);
+        $routes = self::proxyRoutes($proxyId, $remote);
         if($routes === false){
             return $fail("velocity.toml couldn't be read, start the proxy once to make it");
         }
@@ -4477,13 +6478,34 @@ class mcservers{
                 foreach($routes['routes'] as $route){
                     $current[] = ['hostname' => $route['hostname'], 'servers' => array_map($ref, $route['servers'])];
                 }
-                $result = self::setProxyRoutes($proxyId, $current, array_map($ref, $routes['try']), array_keys($routes['servers']));
+                // Only the addresses change, servers keep their server-ip unless the main PC says what it should be.
+                $keepServerIps = array_fill_keys(array_map('strval', array_filter($routes['serverIds'])), null);
+                $result = self::setProxyRoutes($proxyId, $current, array_map($ref, $routes['try']), array_keys($routes['servers']), $remote, array_replace($keepServerIps, $serverIps));
                 return $result['success'] ? $done(null) : $fail($result['error']);
         }
 
         if($serverId === null){
             return $fail("Unknown fix " . $fix);
         }
+        if(!self::validateId($serverId, false)){
+            return $fail("Server " . $serverId . " is on another PC, so it is fixed there");
+        }
+        return self::proxyServerFix($serverId, $fix, self::proxySecret($proxyId), array_key_exists($serverId, $serverIps) && is_string($serverIps[$serverId]) ? $serverIps[$serverId] : "127.0.0.1");
+    }
+    /**
+     * Fixes something proxyServerChecks() found on a server behind a proxy, on the PC the server is on.
+     *
+     * @param string $serverId The server.
+     * @param string $fix The check's fix name.
+     * @param string|null $secret The proxy's forwarding secret.
+     * @param string $serverIp The server-ip it should have, see setProxyRoutes().
+     * @return array ['success' => bool, 'error' => string, 'restart' => the id of the server that needs restarting for it, or null].
+     */
+    public static function proxyServerFix(string $serverId, string $fix, ?string $secret, string $serverIp="127.0.0.1"):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'restart' => null];
+        $done = fn(?string $restart) => ['success' => true, 'error' => "", 'restart' => $restart];
+        $secret = is_string($secret) && $secret !== "" ? $secret : null;
+
         $dir = self::serverDir($serverId);
         $info = self::serverInfo($serverId);
         if(!is_string($dir) || !is_array($info)){
@@ -4493,7 +6515,7 @@ class mcservers{
         switch($fix){
             case "onlineMode":
             case "serverIp":
-                $edit = $fix === "onlineMode" ? ['online-mode' => 'false'] : ['server-ip' => '127.0.0.1'];
+                $edit = $fix === "onlineMode" ? ['online-mode' => 'false'] : ['server-ip' => $serverIp];
                 return self::editServerPropertiesFile($serverId, $edit) ? $done($serverId) : $fail("Failed to change server.properties");
 
             case "installPcf":
@@ -4509,15 +6531,14 @@ class mcservers{
                     return $fail("Installing Proxy Compatible Forge failed: " . trim($result));
                 }
                 // Its settings are written now, so it has the secret from its first start.
-                $config = self::writePcfConfig($proxyId, $dir);
+                $config = self::writePcfConfig($secret, $dir);
                 return $config === "" ? $done($serverId) : $fail("Proxy Compatible Forge was installed, but " . $config);
 
             case "pcfConfig":
-                $config = self::writePcfConfig($proxyId, $dir);
+                $config = self::writePcfConfig($secret, $dir);
                 return $config === "" ? $done($serverId) : $fail($config);
 
             case "paperVelocity":
-                $secret = self::proxySecret($proxyId);
                 if($secret === null){
                     return $fail("The proxy has no forwarding secret yet, fix that first");
                 }
@@ -4565,8 +6586,7 @@ class mcservers{
      *
      * @return string "" on success, otherwise what went wrong.
      */
-    private static function writePcfConfig(string $proxyId, string $serverDir):string{
-        $secret = self::proxySecret($proxyId);
+    private static function writePcfConfig(?string $secret, string $serverDir):string{
         if($secret === null){
             return "the proxy has no forwarding secret yet, fix that first";
         }
@@ -5010,7 +7030,7 @@ class mcservers{
                 continue;
             }
             $settings = self::autoBackupSettings($info);
-            if(!$settings['enabled']){
+            if(!$settings['enabled'] || self::moveLockInfo($id) !== null){
                 continue;
             }
 
