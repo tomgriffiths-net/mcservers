@@ -60,5 +60,5 @@
         "ubuntu"
     ],
     "architectures": [],
-    "description": "Added more backup functionality"
+    "description": "Fixed backup paths"
 }
