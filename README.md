@@ -15,9 +15,18 @@ Changing the time or days never starts a backup straight away, even if the new t
 **backupOverview(id)** gives a server's settings, when its next automatic backup is, and its backups, saying which automatic ones the keep settings will delete. **listBackups(id)** lists a server's backups.
 A server that hasn't been started since its last backup is skipped. Automatic backups are named auto-[date]_[time], e.g. auto-2026-12-11_04-00-00, and only these are ever deleted:
 after each automatic backup, the newest one of each of the last 3 days is kept, plus the newest of the week before those, so there are 4, the oldest being 3 to 9 days old.
-A backup time missed while the server manager wasn't running is caught up once when it next runs. The manager keeps track of this in autoBackups.json in the backups folder.
+A backup time missed while the server manager wasn't running is caught up once when it next runs. The manager keeps track of this in backupState.json in each server's backups folder ([server id]/backupState.json), with lastSlot, usedSinceBackup and latest (the newest backup's name). As a server is only on one PC, PCs sharing a backups folder (such as a network share) never write the same file. Older versions kept every server's in autoBackups.json and latestBackups.json, which is carried over the first time.
 
 Backups made by hand are named manual-[date]_[time] unless a name is given, players get a 10 second warning before a running server stops.
+
+A backup on the PC the server is on can be restored with the manager's **queueRestore** action (the website's Backups page uses it): a running server is stopped (players are warned for 10 seconds) and started again afterwards. It can first be backed up as it is now, as a backup by hand. The backup is extracted in the background to the restoring folder inside the servers folder, and only once that has worked is it swapped in for the server's files, which are then deleted. If anything fails the server's files aren't changed. The backup is kept unless asked otherwise. Restoring needs RAR.
+
+**deleteBackup(id, name)** deletes a backup, unless it is being restored.
+
+On Windows, when the backups folder is inside a OneDrive folder (one named by the OneDrive, OneDriveConsumer or OneDriveCommercial environment variables, or a folder named OneDrive or "OneDrive - [organisation]"), backups can be kept online-only to save space on the PC:
+- **setBackupStorage(id, name, where)** makes a backup online-only ("online", `attrib +U -P`, OneDrive frees its space once it has uploaded it) or always kept on the PC ("local", `attrib -U +P`, downloading it if it is online-only). **backupStorage(id)** says where each backup is: local, online or pinned (always on the PC), read with one attrib command. backupOverview() gives it as each backup's **storage**, with **oneDrive** (the OneDrive folder, or null).
+- PCs can share one backups folder, such as nodes reaching the main PC's OneDrive folder through a network share. The PC with the OneDrive folder does the OneDrive things (attrib) for every server's backups in it, wherever the server is: a mcservers-backups.json marker in the backups folder says which PC that is (the main PC claims its own), and a node whose backups folder is the main PC's (the same marker) leaves it to the main PC. Network paths (\\\\server\\share) are never treated as OneDrive. The main PC fills in each backup's storage for the website and makes the node's servers' backups online-only, getting their settings with **onlineOnlyInfo()**.
+- With **onlineOnly** on in a server's autoBackup settings, every backup but the newest is made online-only once it is **onlineOnlyAfterHours** old (24 by default, giving OneDrive time to upload it), checked every 10 minutes. Backups kept on the PC by hand are left alone. An online-only backup can still be restored, OneDrive downloads it when it is read.
 <br>
 
 For function documentation see https://www.tomgriffiths.net/php-cli/docs/packages/mcservers.html.
@@ -42,7 +51,8 @@ Each is kept in mcserversInfo.json (name, memory), in server.properties (its "pr
 - The manager's **setSettings** action does the same, and tells a running proxy to reload when only its message or player count changed. It returns whether a restart is needed.
 
 # Memory
-- **systemMemory()** gives the computer's total and available memory in MB (Windows with the ffi extension or PowerShell, Linux from /proc/meminfo).
+- **systemMemory()** gives the computer's total and available memory in MB. Linux reads /proc/meminfo. Windows tries the ffi extension (fastest, extension=ffi in php.ini), the com_dotnet extension, PowerShell and then WMIC, and sticks with the first that works. PowerShell and WMIC take around a second, so their results are kept for 10 seconds. Why it can't be read is logged, and given as **problem** by memoryOverview().
+- **memoryDiagnostics()** tries every way of reading the memory and says how each went, for finding out why it can't be read: run `mcservers::memoryDiagnostics()` in PHP-CLI.
 - **memoryOverview()** gives the total, available, the memory used by running servers (also per server) and by everything else, for the website's servers list. It must run in the communicator server, where the server manager is.
 
 # Whitelists
@@ -67,7 +77,7 @@ Servers can run on more than one PC. The PC the website talks to is the main PC,
 A stopped server can be moved to another PC with **moveServer(id, to)** (to is a node's name, "" for the main PC), which the main PC does, one server at a time. **moveStatus(id)** gives how it is going, see moveJobSummary().
 - A background PHP-CLI process on the main PC (moveWorker) copies the server's files from the PC it is on to the new one, in pieces of up to 1 MB through the communicators. Each piece is a short request, so every PC keeps answering while a server moves, and no other ports are used. Each piece is checked with its MD5 when it arrives, and every file's modified time is kept.
 - While it moves, its PC won't start or back it up (it has a mcservers-moving.json lock file), and the main PC won't change it. Servers show the state "moving".
-- Once every file has arrived it is moved out of the way on its old PC and put in place on the new one, then deleted from the old PC. Its backups stay on the old PC (in its backups folder), so there are always backups of it somewhere, and its new PC makes its new ones. Its automatic backup state (in autoBackups.json) goes with it, so it isn't due a backup straight away, and so does whether it starts with PHP-CLI (mainServers).
+- Once every file has arrived it is moved out of the way on its old PC and put in place on the new one, then deleted from the old PC. Its backups stay on the old PC (in its backups folder), so there are always backups of it somewhere, and its new PC makes its new ones. Its automatic backup state (backupState.json) goes with it, so it isn't due a backup straight away, and so does whether it starts with PHP-CLI (mainServers).
 - Proxies that send players to it, or all of its servers if it is a proxy, are given its new address, and its server-ip is set for where its proxies now are.
 - If anything fails before it is in place on the new PC it is put back, and what was copied is deleted. If the moving process stops part way, the main PC's manager starts it again to put the server back (or to finish deleting it from its old PC). Partly copied servers that couldn't be deleted (such as when the new PC went offline) are deleted by that PC after 6 hours.
 - The PC receiving a server needs communicator_server 1.19.2 or newer: older versions keep every piece in memory until PHP-CLI is restarted. communicator 1.10.1 or newer on the PCs makes it about twice as fast. Moves use the moving folder inside the servers folder.
@@ -191,6 +201,7 @@ Server data is the information stored in the mcserversInfo.json file that is in 
     - **maxSizeGB**: The most space the server's automatic backups may use together, the oldest are deleted to stay under it (the newest is always kept), 0 for no limit.
     - **skipIfUnused**: A boolean specifying whether to skip the backup when the server hasn't been started since its last backup.
     - **warnPlayersMinutes**: How many minutes players are warned before a running server is stopped for the backup, can be a fraction e.g. 0.5.
+    - **onlineOnly**: When the backups folder is in OneDrive, make every backup but the newest online-only (see Backups), false by default. **onlineOnlyAfterHours**: once a backup is this many hours old, 24 by default.
 - **specialSettings**: An array containing information on special settings the server has.
 
 See the serverData example at the bottom of this readme.
@@ -329,14 +340,15 @@ The managers response will be an array with a success set, which is a boolean in
 - **start**: Starts a server.
 - **stop**: Stops a server.
 - **sendCommand**: Sends a minecraft server console command to a server, this requires the extra data in the command to be a string of the command that will be sent to the server.
-- **backup**: Makes a backup of a stopped server, the extra data can optionally be a string specifying a specific backup name, otherwise the backup name will be manual-[date]_[time]. When the backup finishes successfully the backup name is put into the latestBackups.json file in the backups folder. The response includes the backup name.
+- **backup**: Makes a backup of a stopped server, the extra data can optionally be a string specifying a specific backup name, otherwise the backup name will be manual-[date]_[time]. When the backup finishes successfully the backup name is saved as latest in the server's backupState.json. The response includes the backup name.
 - **queueBackup**: Queues a backup that stops the server first if it is running and starts it again afterwards. The extra data can be an array with:
   - **name** (optional, letters, numbers, - and _).
   - **delaySeconds**: back up this long from now, whether or not the server is running. Or **warnSeconds**: how long a running server's players are warned first (10 by default), a stopped server is backed up straight away.
   - **message**: said to players as the first warning instead of "The server is restarting for a backup in ...". Reminders follow at 30, 10, 5 and 1 minutes and 10 seconds.
 
   Waiting for its time doesn't hold up other servers' backups, only the stopping and backing up is done one server at a time.
-- **cancelBackup**: Cancels the server's queued backup or restart, if it hasn't started stopping the server yet. Players who were warned are told.
+- **queueRestore**: Restores one of the server's backups on this PC, see Backups. The extra data is an array with **backup** (its name), **backupFirst** (back up the server as it is now first, true by default), **keepBackup** (true by default) and **warnSeconds** (10 by default). Its job's phases are those of a backup, then restoring (extracting) and cleaning (deleting the replaced files), and the server's state is "restoring" while it is extracted. Its result in backupStatus's lastResult has **kind** "restore", **beforeName** (the backup made first) and **warnings**, such as the backup having a different port.
+- **cancelBackup**: Cancels the server's queued backup, restart or restore, if it hasn't started stopping the server yet. Players who were warned are told.
 - **setSettings**: Changes the server's main settings, see Settings. The extra data is key => value. The response has **changed**, **restartNeeded**, **reloaded** and **proxies**.
 - **whitelistSet**: Changes the server's whitelist. The extra data is an array with any of **add** (a list of ['uuid', 'name']), **remove** (a list of UUIDs) and **enabled** (bool). A running server is told with `whitelist on/off` and `whitelist reload` (`globalwhitelist reload` for a proxy). The response has **changed**, **reloaded** and the new **whitelist**.
 - **queueRestart**: Stops the server and starts it again, with the same warnings as backups. The extra data can be an array with **warnSeconds** (10 by default) and **message**. Proxies have no say command, so their players aren't warned.
@@ -419,7 +431,9 @@ Here is an example of the mcserversInfo.json file that holds the server data for
         },
         "maxSizeGB": 0,
         "skipIfUnused": true,
-        "warnPlayersMinutes": 5
+        "warnPlayersMinutes": 5,
+        "onlineOnly": false,
+        "onlineOnlyAfterHours": 24
     },
     "specialSettings": []
 }

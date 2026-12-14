@@ -17,6 +17,7 @@ class mcservers{
     private static $moveWorkerProcs = [];      // move token => the moveWorker process started for it
     private static $isMoveWorker = false;
     private static $lastMoveTick = 0;
+    private static $lastOnlineOnlyCheck = 0;
     //CLI functions
     /**
      * @internal
@@ -1969,6 +1970,10 @@ class mcservers{
             self::manager_scheduleAutoBackups();
         }
         self::manager_runBackupJobs();
+        if(PHP_OS_FAMILY === "Windows" && time() - self::$lastOnlineOnlyCheck >= 600){
+            self::$lastOnlineOnlyCheck = time();
+            self::manager_onlineOnlyBackups();
+        }
 
         self::$bypassCommunicatorRunRequrement = false;
 
@@ -2089,6 +2094,14 @@ class mcservers{
             "setAutoBackupSettings" => [
                 "function" => "mcservers::nodeCall",
                 "args" => ["setAutoBackupSettings", "--0", "--1"]
+            ],
+            "deleteBackup" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["deleteBackup", "--0", "--1"]
+            ],
+            "setBackupStorage" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["setBackupStorage", "--0", "--1", "--2"]
             ],
             "lookupPlayer" => [
                 "function" => "mcservers::nodeCall",
@@ -2264,7 +2277,7 @@ class mcservers{
             ];
         }
 
-        if(in_array($action, ["start", "backup", "queueBackup", "queueRestart", "setSettings", "whitelistSet", "proxySaveRoutes", "proxyFix", "proxyServerFix", "proxySetServerIp"], true) && self::moveLockInfo($id) !== null){
+        if(in_array($action, ["start", "backup", "queueBackup", "queueRestart", "queueRestore", "setSettings", "whitelistSet", "proxySaveRoutes", "proxyFix", "proxyServerFix", "proxySetServerIp"], true) && self::moveLockInfo($id) !== null){
             return [
                 'success' => false,
                 'error' => "Server " . $id . " is being moved to another PC"
@@ -2705,6 +2718,53 @@ class mcservers{
                 'name' => $name
             ];
         }
+        elseif($action === "queueRestore"){
+            // Puts one of this server's backups on this PC back in place of its files: it is stopped first if it is running (warning the players),
+            // optionally backed up as it is now (a backup by hand), then the backup is extracted next to it and swapped in, and it is started again if it was running.
+            // extra: ['backup' => backup name, 'backupFirst' => true, 'keepBackup' => true, 'warnSeconds' => 10]
+            $name = (is_array($extra) && is_string($extra['backup'] ?? null)) ? $extra['backup'] : "";
+            $backupsPath = self::settingPath("backupsPath");
+            $archive = is_string($backupsPath) && self::validBackupName($name) ? self::joinPath($backupsPath, $id, $name . ".rar") : "";
+            if($archive === "" || !is_file($archive)){
+                return [
+                    'success' => false,
+                    'error' => "There is no backup called " . $name . " of this server on this PC"
+                ];
+            }
+            if(isset(self::$backupJobs[$id])){
+                return [
+                    'success' => false,
+                    'error' => "A backup, restart or restore of this server is already waiting or in progress"
+                ];
+            }
+            if(!in_array($serverStats['state'], ["stopped", "online"], true)){
+                return [
+                    'success' => false,
+                    'error' => "The server is " . $serverStats['state'] . ", it can be restored when it is stopped or online"
+                ];
+            }
+            if(e_rar::path() === null){
+                return [
+                    'success' => false,
+                    'error' => "RAR isn't installed on this PC, it is needed to extract the backup"
+                ];
+            }
+            $warnSeconds = (is_array($extra) && is_numeric($extra['warnSeconds'] ?? null)) ? min(max((int) $extra['warnSeconds'], 0), 3600) : 10;
+            $delay = $serverStats['state'] === "online" ? $warnSeconds : 0;
+
+            $job = self::newBackupJob($name, false, $delay, "", "restore");
+            $job['backupFirst'] = !is_array($extra) || ($extra['backupFirst'] ?? true) !== false;
+            $job['keepBackup'] = !is_array($extra) || ($extra['keepBackup'] ?? true) !== false;
+            $job['beforeName'] = null;
+            self::$backupJobs[$id] = $job;
+            $serverStats['newoutput'] .= self::manager_message(1, "Restoring backup " . $name . ($delay > 0 ? " in " . self::durationText($delay) : "") . " queued", $id);
+            if($delay > 0){
+                self::manager_sendBackupWarnings($id, $delay);
+            }
+            return [
+                'success' => true
+            ];
+        }
         elseif($action === "queueRestart"){
             // Stops the server (warning players first) and starts it again. extra: ['warnSeconds' => 10, 'message' => ...]
             if(isset(self::$backupJobs[$id])){
@@ -2995,9 +3055,10 @@ class mcservers{
             }
 
             unset(self::$backupJobs[$id]);
-            $serverStats['newoutput'] .= self::manager_message(1, "Backup " . $job['name'] . " cancelled", $id);
+            $what = match($job['kind'] ?? "backup"){"restart" => "The restart", "restore" => "Restoring backup " . $job['name'], default => "Backup " . $job['name']};
+            $serverStats['newoutput'] .= self::manager_message(1, $what . " cancelled", $id);
             if($serverStats['state'] === "online" && $job['firstWarningLeft'] !== null && self::canSay($id)){
-                self::manager_sendCommandToServer($id, "say The backup has been cancelled, the server is not restarting");
+                self::manager_sendCommandToServer($id, "say The " . (($job['kind'] ?? "backup") === "restore" ? "restore" : "backup") . " has been cancelled, the server is not restarting");
             }
             return [
                 'success' => true
@@ -3300,6 +3361,8 @@ class mcservers{
         'memoryOverview' => ['memoryOverview', 'merge'],
         'backupOverview' => ['backupOverview', 'id'],
         'setAutoBackupSettings' => ['setAutoBackupSettings', 'id'],
+        'deleteBackup' => ['deleteBackup', 'id'],
+        'setBackupStorage' => ['setBackupStorage', 'id'],
         'lookupPlayer' => ['lookupPlayer', 'local'],
         'serverInfo' => ['serverInfo', 'id'],
         'serverDir' => ['serverDir', 'id'],
@@ -3317,6 +3380,7 @@ class mcservers{
         'nodeHello' => ['nodeHello', 'local'],
         'nodeFiles' => ['nodeFilesLocal', 'local'],
         'proxyBackends' => ['proxyBackends', 'local'],
+        'onlineOnlyInfo' => ['onlineOnlyInfo', 'local'],
         // The steps of moving a server, run on the PC it is moving from or to, see moveWorker().
         'moveLock' => ['moveLock', 'local'],
         'moveUnlock' => ['moveUnlock', 'local'],
@@ -3361,7 +3425,22 @@ class mcservers{
             if($action === "manage" && in_array($args[1] ?? null, self::NODE_PROXY_ACTIONS, true)){
                 return self::nodeProxy((string) ($args[0] ?? ""), (string) $args[1], $args[2] ?? null);
             }
+            // A node's server whose backups are in this PC's OneDrive folder, reached over the network: this PC does the OneDrive things.
+            if($action === "setBackupStorage" && self::managedOneDriveFolder() !== null){
+                $folder = self::backupsFolder((string) ($args[0] ?? ""));
+                if($folder !== null && is_string($args[1] ?? null) && self::validBackupName($args[1]) && is_file(self::joinPath($folder, $args[1] . ".rar"))){
+                    return self::setBackupStorage((string) $args[0], $args[1], (string) ($args[2] ?? ""));
+                }
+            }
             $result = self::nodeCallById($action, $args);
+            if($action === "backupOverview" && is_array($result) && ($result['oneDrive'] ?? null) === null && self::serverNode((string) $args[0]) !== null && self::mainDoesOneDriveFor($result['backupsMarker'] ?? null)){
+                $storage = self::backupStorage((string) $args[0]);
+                foreach($result['backups'] as $i => $backup){
+                    $result['backups'][$i]['storage'] = $storage[$backup['name']] ?? null;
+                }
+                $result['oneDrive'] = self::managedOneDriveFolder();
+                $result['oneDriveBy'] = "the main PC";
+            }
             if($moving !== null && $action === "manage" && ($args[1] ?? null) === "getStats" && is_array($result['stats'] ?? null)){
                 $result['stats']['state'] = "moving";
             }
@@ -4757,7 +4836,7 @@ class mcservers{
         $mainServers = settings::read('mainServers');
         return [
             'success' => true, 'error' => "", 'files' => $files, 'dirs' => $dirs,
-            'backupState' => self::autoBackupState()[$id] ?? null,
+            'backupState' => self::serverBackupState($id) ?: null,
             'mainServer' => is_array($mainServers) && in_array($id, $mainServers)
         ];
     }
@@ -4875,16 +4954,7 @@ class mcservers{
         if($deleted === false){
             return ['success' => true, 'error' => "", 'done' => false];
         }
-        // Its automatic backup state went with it. The server might be on this PC again by now, if it was moved back, so it is only removed while it isn't.
-        $backupsPath = self::settingPath("backupsPath");
-        if(is_string($backupsPath) && !self::validateId($id, false)){
-            $file = self::joinPath($backupsPath, "autoBackups.json");
-            $state = is_file($file) ? json_decode((string) @file_get_contents($file), true) : null;
-            if(is_array($state) && array_key_exists($id, $state)){
-                unset($state[$id]);
-                json::writeFile($file, $state, true);
-            }
-        }
+        // Its backup state is left in its backups folder with its backups: the new PC has its own copy, or the same file when they share the folder.
         return ['success' => true, 'error' => "", 'done' => true];
     }
 
@@ -4985,7 +5055,9 @@ class mcservers{
         }
         unset(self::$serverStats[$id], self::$localServerStats[$id], self::$serverPropertiesCache[$id], self::$consoleBuffers[$id]);
         foreach(is_array($backupState) ? $backupState : [] as $key => $value){
-            self::setAutoBackupState($id, (string) $key, $value);
+            if(in_array($key, ["lastSlot", "usedSinceBackup", "latest"], true)){
+                self::setAutoBackupState($id, (string) $key, $value);
+            }
         }
         if($mainServer){
             self::addMainServer($id);
@@ -5413,11 +5485,66 @@ class mcservers{
         self::$systemMemoryCache = ['time' => microtime(true), 'memory' => $memory];
         return $memory;
     }
+    private static $memoryProblem = null;
+    private static $windowsMemoryMethod = null;
+    private static $memoryComWmi = null;
+    /**
+     * The memory on Windows, trying each way of reading it until one works, then sticking with that one:
+     * ffi (fastest, needs extension=ffi in php.ini), com (needs extension=com_dotnet), PowerShell, then WMIC.
+     * PowerShell and WMIC take around a second, so their results are kept for 10 seconds, and when nothing works it isn't tried again for a minute.
+     */
     private static function windowsMemory():?array{
-        if(self::$kernel32Memory === null){
-            self::$kernel32Memory = false;
-            if(PHP_INT_SIZE === 8 && extension_loaded('ffi')){
-                try{
+        static $slowCache = null;
+        if($slowCache !== null && microtime(true) < $slowCache['until']){
+            return $slowCache['memory'];
+        }
+        $methods = self::$windowsMemoryMethod !== null ? [self::$windowsMemoryMethod] : ["ffi", "com", "powershell", "wmic"];
+        $problems = [];
+        foreach($methods as $method){
+            $result = self::windowsMemoryBy($method);
+            if(is_array($result)){
+                if(self::$windowsMemoryMethod !== $method){
+                    self::$windowsMemoryMethod = $method;
+                    if($method !== "ffi"){
+                        mklog(1, "Reading the computer's memory with " . $method . (in_array($method, ["powershell", "wmic"], true) ? ", which is slow. Adding extension=ffi to php.ini makes it fast" : "") . ($problems !== [] ? " (" . implode("; ", $problems) . ")" : ""));
+                    }
+                }
+                self::$memoryProblem = null;
+                if(in_array($method, ["powershell", "wmic"], true)){
+                    $slowCache = ['until' => microtime(true) + 10, 'memory' => $result];
+                }
+                return $result;
+            }
+            $problems[] = $method . ": " . $result;
+        }
+        if(self::$windowsMemoryMethod !== null){
+            // The way that worked has stopped working, so every way is tried again next time.
+            self::$windowsMemoryMethod = null;
+        }
+        $problem = implode("; ", $problems);
+        if(self::$memoryProblem !== $problem){
+            mklog(2, "The computer's memory couldn't be read: " . $problem);
+        }
+        self::$memoryProblem = $problem;
+        $slowCache = ['until' => microtime(true) + 60, 'memory' => null];
+        return null;
+    }
+    /**
+     * Reads the memory on Windows one way.
+     *
+     * @return array|string ['total' => MB, 'available' => MB], or why it didn't work.
+     */
+    private static function windowsMemoryBy(string $method):array|string{
+        $fromKb = fn($total, $free) => is_numeric($total) && is_numeric($free) && (int) $total > 0 ? ['total' => intdiv((int) $total, 1024), 'available' => intdiv((int) $free, 1024)] : "it gave " . var_export($total, true) . " and " . var_export($free, true);
+        try{
+            if($method === "ffi"){
+                if(!extension_loaded('ffi')){
+                    return "the ffi extension isn't on (extension=ffi in php.ini)";
+                }
+                if(PHP_INT_SIZE !== 8){
+                    return "PHP is 32-bit";
+                }
+                if(self::$kernel32Memory === null){
                     self::$kernel32Memory = FFI::cdef('
                         typedef struct {
                             uint32_t dwLength; uint32_t dwMemoryLoad;
@@ -5427,24 +5554,87 @@ class mcservers{
                         int GlobalMemoryStatusEx(MEMORYSTATUSEX* buffer);
                     ', 'kernel32.dll');
                 }
-                catch(Throwable $e){
-                    mklog(2, "Could not use the ffi extension to read the memory, PowerShell is used instead which is slower: " . $e->getMessage());
+                $status = self::$kernel32Memory->new('MEMORYSTATUSEX');
+                $status->dwLength = FFI::sizeof($status);
+                if(!self::$kernel32Memory->GlobalMemoryStatusEx(FFI::addr($status))){
+                    return "GlobalMemoryStatusEx failed";
                 }
-            }
-        }
-        if(self::$kernel32Memory instanceof FFI){
-            $status = self::$kernel32Memory->new('MEMORYSTATUSEX');
-            $status->dwLength = FFI::sizeof($status);
-            if(self::$kernel32Memory->GlobalMemoryStatusEx(FFI::addr($status))){
                 return ['total' => intdiv((int) $status->ullTotalPhys, 1048576), 'available' => intdiv((int) $status->ullAvailPhys, 1048576)];
             }
+            if($method === "com"){
+                if(!class_exists('COM')){
+                    return "the com_dotnet extension isn't on (extension=com_dotnet in php.ini)";
+                }
+                self::$memoryComWmi ??= new COM('winmgmts:{impersonationLevel=impersonate}!\\\\.\\root\\cimv2');
+                foreach(self::$memoryComWmi->ExecQuery('SELECT TotalVisibleMemorySize, FreePhysicalMemory FROM Win32_OperatingSystem') as $os){
+                    return $fromKb($os->TotalVisibleMemorySize, $os->FreePhysicalMemory);
+                }
+                return "WMI gave nothing";
+            }
+            if($method === "powershell"){
+                // Through WMI, or .NET if WMI doesn't work. Sent encoded so no quoting can get in the way.
+                $script = 'try{ $o = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; "$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory)" }'
+                    . ' catch{ Add-Type -AssemblyName Microsoft.VisualBasic; $c = New-Object Microsoft.VisualBasic.Devices.ComputerInfo; "$([math]::Floor($c.TotalPhysicalMemory / 1024)) $([math]::Floor($c.AvailablePhysicalMemory / 1024))" }';
+                $encoded = base64_encode(implode("", array_map(fn($char) => $char . "\0", str_split($script))));
+                $root = getenv("SystemRoot");
+                $powershell = is_string($root) && is_file($root . "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe") ? $root . "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" : "powershell";
+                $out = [];
+                $code = null;
+                exec(cmd::arg($powershell) . ' -NoProfile -NonInteractive -EncodedCommand ' . $encoded . ' 2>&1', $out, $code);
+                foreach($out as $line){
+                    if(preg_match('/^\s*(\d+)\s+(\d+)\s*$/', $line, $m) === 1){
+                        return $fromKb($m[1], $m[2]);
+                    }
+                }
+                return "exit code " . var_export($code, true) . ", output: " . substr(trim(implode(" ", $out)), 0, 300);
+            }
+            if($method === "wmic"){
+                // Windows Server 2025 and newer Windows 11 don't have WMIC unless it is added as an optional feature.
+                $root = getenv("SystemRoot");
+                $wmic = is_string($root) ? $root . "\\System32\\wbem\\WMIC.exe" : "";
+                if($wmic === "" || !is_file($wmic)){
+                    return "WMIC isn't installed";
+                }
+                $out = [];
+                exec(cmd::arg($wmic) . ' OS get FreePhysicalMemory,TotalVisibleMemorySize /value 2>&1', $out, $code);
+                $text = implode("\n", $out);
+                preg_match('/TotalVisibleMemorySize=(\d+)/', $text, $total);
+                preg_match('/FreePhysicalMemory=(\d+)/', $text, $free);
+                return isset($total[1], $free[1]) ? $fromKb($total[1], $free[1]) : "exit code " . var_export($code, true) . ", output: " . substr(trim($text), 0, 300);
+            }
         }
-        $out = [];
-        exec('powershell -NoProfile -NonInteractive -Command "$o = Get-CimInstance Win32_OperatingSystem; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory)\""', $out);
-        if(isset($out[0]) && preg_match('/^(\d+)\s+(\d+)/', trim($out[0]), $m) === 1){
-            return ['total' => intdiv((int) $m[1], 1024), 'available' => intdiv((int) $m[2], 1024)];
+        catch(Throwable $e){
+            if($method === "com"){
+                self::$memoryComWmi = null;
+            }
+            return get_class($e) . ": " . $e->getMessage();
         }
-        return null;
+        return "unknown way";
+    }
+    /**
+     * Tries every way of reading the computer's memory and says how each went, for finding out why it can't be read.
+     * Run it in PHP-CLI with: mcservers::memoryDiagnostics()
+     */
+    public static function memoryDiagnostics():array{
+        $results = [
+            'os' => PHP_OS_FAMILY . " " . php_uname('r') . " " . php_uname('v'),
+            'php' => PHP_VERSION . " " . (PHP_INT_SIZE * 8) . "-bit " . PHP_SAPI,
+            'php.ini' => php_ini_loaded_file(),
+            'ffi.enable' => ini_get('ffi.enable'),
+            'methodInUse' => self::$windowsMemoryMethod,
+            'lastProblem' => self::$memoryProblem
+        ];
+        if(PHP_OS_FAMILY === "Windows"){
+            foreach(["ffi", "com", "powershell", "wmic"] as $method){
+                $start = microtime(true);
+                $result = self::windowsMemoryBy($method);
+                $results[$method] = (is_array($result) ? "works: " . $result['total'] . " MB, " . $result['available'] . " MB available" : "doesn't work: " . $result) . " (" . round((microtime(true) - $start) * 1000) . " ms)";
+            }
+        }
+        else{
+            $results['linux'] = self::systemMemory();
+        }
+        return $results;
     }
     /**
      * How the computer's memory is used, for the website's server list.
@@ -5472,7 +5662,8 @@ class mcservers{
             'available' => $memory['available'] ?? null,
             'servers' => $servers,
             'other' => $memory === null ? null : max(0, $memory['total'] - $memory['available'] - $servers),
-            'perServer' => $perServer
+            'perServer' => $perServer,
+            'problem' => $memory === null ? (self::$memoryProblem ?? "unknown") : null
         ];
         $cache = ['time' => microtime(true), 'overview' => $overview];
         return $overview;
@@ -6671,7 +6862,9 @@ class mcservers{
             ],
             "maxSizeGB" => 0,
             "skipIfUnused" => true,
-            "warnPlayersMinutes" => 5
+            "warnPlayersMinutes" => 5,
+            "onlineOnly" => false,           // In a OneDrive folder: make every backup but the newest online-only, see manager_onlineOnlyBackups()
+            "onlineOnlyAfterHours" => 24     // once it is this old, giving OneDrive time to upload it
         ];
     }
     /**
@@ -6805,8 +6998,14 @@ class mcservers{
      * @return array|false A list of ['name', 'time' (unix time), 'size' (bytes), 'auto' (made automatically, so it can be deleted by the keep settings)], or false for an invalid id.
      */
     public static function listBackups(string $id):array|false{
+        return self::validateId($id, false) ? self::listBackupFiles($id) : false;
+    }
+    /**
+     * The backups in a server's backups folder on this PC, whichever PC the server is on, see listBackups().
+     */
+    private static function listBackupFiles(string $id):array|false{
         $backupsPath = self::settingPath("backupsPath");
-        if(!self::validateId($id, false) || !is_string($backupsPath)){
+        if(preg_match('/^\d{3}$/', $id) !== 1 || !is_string($backupsPath)){
             return false;
         }
         $list = [];
@@ -6817,6 +7016,220 @@ class mcservers{
         }
         usort($list, fn($a, $b) => $b['time'] <=> $a['time']);
         return $list;
+    }
+    /**
+     * A server's backups folder as a full path, as the backups path can be relative to PHP-CLI's folder.
+     */
+    private static function backupsFolder(string $id):?string{
+        $backupsPath = self::settingPath("backupsPath");
+        if(!is_string($backupsPath) || preg_match('/^\d{3}$/', $id) !== 1){
+            return null;
+        }
+        $full = realpath($backupsPath);
+        return self::joinPath(is_string($full) ? $full : $backupsPath, $id);
+    }
+    /**
+     * The OneDrive folder a path is in, or null if it isn't in one (or this isn't Windows). OneDrive's folders are the ones in the
+     * OneDrive, OneDriveConsumer and OneDriveCommercial environment variables, or folders named OneDrive or "OneDrive - [organisation]".
+     */
+    public static function oneDriveFolder(string $path):?string{
+        if(PHP_OS_FAMILY !== "Windows" || $path === "" || str_starts_with(str_replace("/", "\\", $path), "\\\\")){
+            return null; // A network share is OneDrive's on the PC it is on, which does the OneDrive things, see managedOneDriveFolder()
+        }
+        $normal = fn(string $p) => rtrim(strtolower(str_replace("/", "\\", $p)), "\\");
+        $path = $normal($path);
+        foreach(["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] as $variable){
+            $folder = getenv($variable);
+            if(is_string($folder) && $folder !== "" && ($path === $normal($folder) || str_starts_with($path, $normal($folder) . "\\"))){
+                return $folder;
+            }
+        }
+        $parts = explode("\\", $path);
+        foreach($parts as $i => $part){
+            if($i > 0 && ($part === "onedrive" || str_starts_with($part, "onedrive - "))){
+                return implode("\\", array_slice(explode("\\", str_replace("/", "\\", rtrim($path, "\\"))), 0, $i + 1));
+            }
+        }
+        return null;
+    }
+    private const BACKUPS_MARKER = "mcservers-backups.json";
+    /**
+     * The marker in the backups folder: ['id' => the folder's random id, 'oneDriveBy' => the PC (communicator name) that does its OneDrive things, or null].
+     * PCs sharing a backups folder (a network share) see the same id. The main PC, with the OneDrive folder, puts its name in it, so the PCs
+     * reaching it over the network leave OneDrive to it, see managedOneDriveFolder(). Made when it is missing.
+     */
+    private static function backupsMarker():?array{
+        $backupsPath = self::settingPath("backupsPath");
+        if(!is_string($backupsPath) || !files::ensureFolder($backupsPath)){
+            return null;
+        }
+        $file = self::joinPath($backupsPath, self::BACKUPS_MARKER);
+        $marker = is_file($file) ? json_decode((string) @file_get_contents($file), true) : null;
+        if(!is_array($marker) || !is_string($marker['id'] ?? null)){
+            $marker = ['id' => bin2hex(random_bytes(8)), 'oneDriveBy' => null];
+            if(!self::writeFileSafely($file, (string) json_encode($marker, JSON_PRETTY_PRINT))){
+                return null;
+            }
+        }
+        return $marker;
+    }
+    /**
+     * The OneDrive folder this PC's backups folder is in, when this PC does its OneDrive things, otherwise null: when it isn't in OneDrive here
+     * (a network share isn't), or another PC said it does them for this folder. The main PC (the one with nodes) always does them for its own,
+     * a node only when no other PC has said so. Saying so is done here, so it happens whenever this PC looks.
+     */
+    private static function managedOneDriveFolder():?string{
+        $backupsPath = self::settingPath("backupsPath");
+        $full = is_string($backupsPath) ? realpath($backupsPath) : false;
+        $oneDrive = is_string($full) ? self::oneDriveFolder($full) : null;
+        if($oneDrive === null){
+            return null;
+        }
+        $marker = self::backupsMarker();
+        if($marker === null){
+            return $oneDrive;
+        }
+        $me = self::thisPcName();
+        $by = is_string($marker['oneDriveBy'] ?? null) ? $marker['oneDriveBy'] : null;
+        if($by !== $me && ($by === null || self::nodes() !== [])){
+            $marker['oneDriveBy'] = $me;
+            self::writeFileSafely(self::joinPath($full, self::BACKUPS_MARKER), (string) json_encode($marker, JSON_PRETTY_PRINT));
+            $by = $me;
+        }
+        return $by === $me ? $oneDrive : null;
+    }
+    /**
+     * For the main PC: what it needs from a node for its servers' backups in OneDrive, see manager_onlineOnlyBackups().
+     *
+     * @return array ['marker' => the node's backups folder id, or null, 'servers' => id => ['onlineOnly', 'onlineOnlyAfterHours', 'busy' (a backup or restore is going on)]].
+     */
+    public static function onlineOnlyInfo():array{
+        $servers = [];
+        foreach(self::allServers() ?: [] as $id){
+            $info = self::serverInfo((string) $id);
+            if(is_array($info)){
+                $settings = self::autoBackupSettings($info);
+                $servers[(string) $id] = ['onlineOnly' => $settings['onlineOnly'], 'onlineOnlyAfterHours' => $settings['onlineOnlyAfterHours'], 'busy' => isset(self::$backupJobs[(string) $id])];
+            }
+        }
+        return ['marker' => self::backupsMarker()['id'] ?? null, 'servers' => $servers];
+    }
+    /**
+     * Whether the main PC does the OneDrive things for a server's backups on another PC: when that PC's backups folder is this PC's, in OneDrive.
+     */
+    private static function mainDoesOneDriveFor(?string $marker):bool{
+        return is_string($marker) && self::managedOneDriveFolder() !== null && $marker === (self::backupsMarker()['id'] ?? null);
+    }
+    /**
+     * Where each of a server's backups is when its backups folder is in OneDrive: name => "local" (on this PC, OneDrive decides),
+     * "online" (online-only, downloaded again when it is needed) or "pinned" (always kept on this PC). Empty when it isn't in OneDrive.
+     * Read with one attrib command: U is unpinned (online-only), P is pinned, O is offline.
+     */
+    public static function backupStorage(string $id):array{
+        $folder = self::backupsFolder($id);
+        if($folder === null || !is_dir($folder) || self::managedOneDriveFolder() === null){
+            return [];
+        }
+        $out = [];
+        exec('attrib ' . cmd::arg(self::joinPath($folder, "*.rar")) . ' 2>&1', $out);
+        $storage = [];
+        foreach($out as $line){
+            // The attributes come before the file's path, which starts with a drive or \\.
+            if(preg_match('/^(.*?)\s*((?:[A-Za-z]:\\\\|\\\\\\\\).*)$/', rtrim($line), $m) !== 1 || !str_ends_with(strtolower($m[2]), ".rar")){
+                continue;
+            }
+            $flags = strtoupper(str_replace(" ", "", $m[1]));
+            if(preg_match('/^[ARSHOIXVPUBL]*$/', $flags) !== 1){
+                continue; // Not a file's line, such as "Access denied - [file]"
+            }
+            $name = basename(str_replace("\\", "/", $m[2]), ".rar");
+            $storage[$name] = str_contains($flags, "P") ? "pinned" : (str_contains($flags, "U") || str_contains($flags, "O") ? "online" : "local");
+        }
+        return $storage;
+    }
+    /**
+     * Makes a backup online-only ("online": OneDrive frees its space on this PC once it has uploaded it) or keeps it on this PC
+     * ("local": downloaded if it is online-only, then always kept here). Its backups folder needs to be in OneDrive.
+     *
+     * @return array ['success' => bool, 'error' => string].
+     */
+    public static function setBackupStorage(string $id, string $name, string $where):array{
+        $folder = self::backupsFolder($id);
+        $file = $folder !== null && self::validBackupName($name) ? self::joinPath($folder, $name . ".rar") : "";
+        if($file === "" || !is_file($file)){
+            return ['success' => false, 'error' => "There is no backup called " . $name . " of server " . $id . " on this PC"];
+        }
+        if(self::managedOneDriveFolder() === null){
+            return ['success' => false, 'error' => "The backups folder (" . $folder . ") isn't in a OneDrive folder on " . self::thisPcName() . ", or another PC looks after it"];
+        }
+        if(!in_array($where, ["online", "local"], true)){
+            return ['success' => false, 'error' => "It can be made online or local"];
+        }
+        $out = [];
+        $code = null;
+        exec('attrib ' . ($where === "online" ? "+U -P " : "-U +P ") . cmd::arg($file) . ' 2>&1', $out, $code);
+        if($code !== 0){
+            return ['success' => false, 'error' => "attrib failed: " . trim(implode(" ", $out))];
+        }
+        mklog(1, "Backup " . $name . " of server " . $id . ($where === "online" ? " made online-only" : " kept on this PC"));
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * Deletes one of a server's backups on this PC, unless it is being restored.
+     *
+     * @return array ['success' => bool, 'error' => string].
+     */
+    public static function deleteBackup(string $id, string $name):array{
+        $folder = self::backupsFolder($id);
+        $file = $folder !== null && self::validBackupName($name) ? self::joinPath($folder, $name . ".rar") : "";
+        if($file === "" || !is_file($file)){
+            return ['success' => false, 'error' => "There is no backup called " . $name . " of server " . $id . " on this PC"];
+        }
+        $job = self::$backupJobs[$id] ?? null;
+        if(is_array($job) && ($job['kind'] ?? "") === "restore" && $job['name'] === $name){
+            return ['success' => false, 'error' => "Backup " . $name . " is being restored"];
+        }
+        if(!@unlink($file)){
+            return ['success' => false, 'error' => "Backup " . $name . " couldn't be deleted, is it open somewhere?"];
+        }
+        // Older versions saved the server's settings next to the backup too.
+        @unlink(self::joinPath($folder, $name . ".json"));
+        mklog(1, "Deleted backup " . $name . " of server " . $id);
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * For servers with onlineOnly on (see autoBackupDefaults()) whose backups folder is in OneDrive: every backup but the newest is made
+     * online-only once it is onlineOnlyAfterHours old, so there is always one on this PC and the rest are online. Pinned ones are left alone.
+     */
+    private static function manager_onlineOnlyBackups():void{
+        if(self::managedOneDriveFolder() === null){
+            return;
+        }
+        $servers = self::onlineOnlyInfo()['servers'];
+        // The main PC also does it for the nodes' servers whose backups are in its OneDrive folder, which they reach over the network.
+        foreach(self::nodes() as $nodeName => $node){
+            $result = self::nodeForward((string) $nodeName, "onlineOnlyInfo", []);
+            if($result['success'] && is_array($result['result']) && self::mainDoesOneDriveFor($result['result']['marker'] ?? null)){
+                $servers += is_array($result['result']['servers'] ?? null) ? $result['result']['servers'] : [];
+            }
+        }
+        foreach($servers as $id => $settings){
+            $id = (string) $id;
+            if(!$settings['onlineOnly'] || $settings['busy']){
+                continue;
+            }
+            $storage = self::backupStorage($id);
+            $backups = $storage === [] ? [] : (self::listBackupFiles($id) ?: []);
+            $hours = (float) $settings['onlineOnlyAfterHours'];
+            foreach(array_slice($backups, 1) as $backup){
+                if(($storage[$backup['name']] ?? null) === "local" && time() - $backup['time'] >= $hours * 3600){
+                    $result = self::setBackupStorage($id, $backup['name'], "online");
+                    if(!$result['success']){
+                        mklog(2, "Failed to make backup " . $backup['name'] . " of server " . $id . " online-only: " . $result['error']);
+                    }
+                }
+            }
+        }
     }
     /**
      * A server's automatic backup settings and backups, for showing them.
@@ -6849,13 +7262,24 @@ class mcservers{
             $backups[$i]['date'] = date("D j M Y, H:i", $backup['time']);
         }
 
+        // Where each backup is, when the backups folder is in OneDrive.
+        $storage = self::backupStorage($id);
+        foreach($backups as $i => $backup){
+            $backups[$i]['storage'] = $storage[$backup['name']] ?? null;
+        }
+
         $next = $settings['enabled'] && $settings['days'] !== [] ? self::nextAutoBackupSlot((string) $settings['time'], $settings['days']) : null;
         return [
             'settings' => $settings,
             'next' => $next,
             'nextText' => $next === null ? null : date("D j M Y, H:i", $next),
             'timeZone' => date_default_timezone_get(),
-            'backups' => $backups
+            'backups' => $backups,
+            'windows' => PHP_OS_FAMILY === "Windows",
+            'backupsFolder' => self::backupsFolder($id),
+            'oneDrive' => self::managedOneDriveFolder(),
+            'oneDriveBy' => null,
+            'backupsMarker' => self::backupsMarker()['id'] ?? null
         ];
     }
     /**
@@ -6923,6 +7347,19 @@ class mcservers{
             }
             $new['skipIfUnused'] = $changes['skipIfUnused'];
         }
+        if(array_key_exists('onlineOnly', $changes)){
+            if(!is_bool($changes['onlineOnly'])){
+                return ['success' => false, 'error' => "onlineOnly must be true or false"];
+            }
+            $new['onlineOnly'] = $changes['onlineOnly'];
+        }
+        if(array_key_exists('onlineOnlyAfterHours', $changes)){
+            $hours = $changes['onlineOnlyAfterHours'];
+            if(!is_int($hours) && !is_float($hours) || $hours < 1 || $hours > 8760){
+                return ['success' => false, 'error' => "The hours before a backup is made online-only must be from 1 to 8760"];
+            }
+            $new['onlineOnlyAfterHours'] = $hours == (int) $hours ? (int) $hours : (float) $hours;
+        }
         if(array_key_exists('warnPlayersMinutes', $changes)){
             $minutes = $changes['warnPlayersMinutes'];
             if(!is_int($minutes) && !is_float($minutes) || $minutes < 0 || $minutes > 120){
@@ -6984,32 +7421,47 @@ class mcservers{
         }
     }
     /**
-     * Reads the automatic backup state: for each server, the last time a backup was due (lastSlot) and whether it has been started since its last backup.
+     * A server's backup state: the last time an automatic backup was due (lastSlot), whether it has been started since its last backup (usedSinceBackup)
+     * and its newest backup's name (latest). It is in backupState.json in the server's backups folder, so PCs sharing a backups folder (such as a
+     * network share) never write the same file, as a server is only on one PC. It moves with the server.
+     * Older versions kept every server's in autoBackups.json and latestBackups.json, which is carried over the first time.
      */
-    private static function autoBackupState():array{
-        $backupsPath = self::settingPath("backupsPath");
-        if(!is_string($backupsPath)){
+    private static function serverBackupState(string $id):array{
+        $folder = self::backupsFolder($id);
+        if($folder === null){
             return [];
         }
-        $state = json::readFile(self::joinPath($backupsPath, "autoBackups.json"), true, []);
-        return is_array($state) ? $state : [];
+        $file = self::joinPath($folder, "backupState.json");
+        if(is_file($file)){
+            $state = json_decode((string) @file_get_contents($file), true);
+            return is_array($state) ? $state : [];
+        }
+        $state = [];
+        $old = json_decode((string) @file_get_contents(self::joinPath(dirname($folder), "autoBackups.json")), true);
+        if(is_array($old[$id] ?? null)){
+            $state = $old[$id];
+        }
+        $latest = json_decode((string) @file_get_contents(self::joinPath(dirname($folder), "latestBackups.json")), true);
+        if(is_string($latest[$id] ?? null)){
+            $state['latest'] = $latest[$id];
+        }
+        if($state !== [] && files::ensureFolder($folder)){
+            self::writeFileSafely($file, (string) json_encode($state, JSON_PRETTY_PRINT));
+        }
+        return $state;
     }
     private static function setAutoBackupState(string $id, string $key, mixed $value):void{
-        $backupsPath = self::settingPath("backupsPath");
-        if(!is_string($backupsPath)){
+        $folder = self::backupsFolder($id);
+        if($folder === null){
             return;
         }
-        $file = self::joinPath($backupsPath, "autoBackups.json");
-        $state = json::readFile($file, true, []);
-        if(!is_array($state)){
-            $state = [];
-        }
-        if(array_key_exists($key, $state[$id] ?? []) && $state[$id][$key] === $value){
+        $state = self::serverBackupState($id);
+        if(array_key_exists($key, $state) && $state[$key] === $value){
             return;
         }
-        $state[$id][$key] = $value;
-        if(!json::writeFile($file, $state, true)){
-            mklog(2, "Failed to save the automatic backup state");
+        $state[$key] = $value;
+        if(!files::ensureFolder($folder) || !self::writeFileSafely(self::joinPath($folder, "backupState.json"), (string) json_encode($state, JSON_PRETTY_PRINT))){
+            mklog(2, "Failed to save the backup state of server " . $id);
         }
     }
     /**
@@ -7021,8 +7473,6 @@ class mcservers{
         if(!is_array($servers)){
             return;
         }
-        $state = self::autoBackupState();
-
         foreach($servers as $id){
             $id = (string) $id;
             $info = self::serverInfo($id);
@@ -7046,7 +7496,7 @@ class mcservers{
                 continue;
             }
 
-            $lastSlot = $state[$id]['lastSlot'] ?? null;
+            $lastSlot = self::serverBackupState($id)['lastSlot'] ?? null;
             if(!is_int($lastSlot)){
                 self::setAutoBackupState($id, "lastSlot", $slot);
                 continue;
@@ -7085,12 +7535,12 @@ class mcservers{
      */
     private static function newBackupJob(string $name, bool $auto, int $delaySeconds, string $message="", string $kind="backup"):array{
         return [
-            'kind' => $kind,         // backup, or restart (stop and start again, without a backup)
+            'kind' => $kind,         // backup, restart (stop and start again, without a backup) or restore (see the queueRestore action)
             'name' => $name,
             'auto' => $auto,
             'message' => $message,
             'startAt' => time() + max(0, $delaySeconds),
-            'phase' => "waiting",    // waiting (until startAt), queued (for another server's backup), stopping, backup
+            'phase' => "waiting",    // waiting (until startAt), queued (for another server's backup), stopping, backup, and for restores restoring (extracting) and cleaning (deleting the old files)
             'phaseSince' => time(),
             'firstWarningLeft' => null,
             'warnedAt' => [],
@@ -7103,7 +7553,7 @@ class mcservers{
      */
     private static function busyBackupJob():?string{
         foreach(self::$backupJobs as $id => $job){
-            if(($job['kind'] ?? "backup") === "backup" && ($job['phase'] === "stopping" || $job['phase'] === "backup")){
+            if(in_array($job['kind'] ?? "backup", ["backup", "restore"], true) && in_array($job['phase'], ["stopping", "backup", "restoring", "cleaning"], true)){
                 return (string) $id;
             }
         }
@@ -7126,7 +7576,9 @@ class mcservers{
             'message' => $job['message'],
             'startAt' => $job['startAt'],
             'secondsLeft' => max(0, $job['startAt'] - time()),
-            'waitingForAnotherBackup' => $job['phase'] === "queued" && $busy !== null && $busy !== $id
+            'waitingForAnotherBackup' => $job['phase'] === "queued" && $busy !== null && $busy !== $id,
+            'backupFirst' => $job['backupFirst'] ?? null,
+            'beforeName' => $job['beforeName'] ?? null
         ];
     }
     /**
@@ -7162,7 +7614,7 @@ class mcservers{
         }
 
         if($job['phase'] === "queued"){
-            $busy = ($job['kind'] ?? "backup") === "backup" ? self::busyBackupJob() : null;
+            $busy = ($job['kind'] ?? "backup") !== "restart" ? self::busyBackupJob() : null;
             if($busy !== null && $busy !== $id){
                 if(!$job['waitNoted']){
                     $job['waitNoted'] = true;
@@ -7214,8 +7666,182 @@ class mcservers{
 
         if($job['phase'] === "backup" && $state === "stopped"){
             $exit = self::$localServerStats[$id]['lastBackupExit'] ?? null;
-            self::manager_finishBackupJob($id, $exit === 0, $exit === 0 ? "" : "The backup process failed (" . var_export($exit, true) . ")");
+            if(($job['kind'] ?? "backup") === "restore"){
+                if($exit !== 0){
+                    self::manager_finishBackupJob($id, false, "The backup before restoring failed (" . var_export($exit, true) . "), nothing was restored");
+                    return;
+                }
+                self::manager_note($id, 1, "Backed up as " . $job['beforeName'] . " before restoring");
+                self::manager_startRestoreExtract($id);
+            }
+            else{
+                self::manager_finishBackupJob($id, $exit === 0, $exit === 0 ? "" : "The backup process failed (" . var_export($exit, true) . ")");
+            }
+            return;
         }
+
+        if($job['phase'] === "restoring"){
+            $status = is_resource($job['restoreProc'] ?? null) ? proc_get_status($job['restoreProc']) : ['running' => false];
+            if($status['running']){
+                return;
+            }
+            // The exit code is only known the first time the process is seen to have finished. 1 is a warning that doesn't stop RAR extracting.
+            $exit = is_int($status['exitcode'] ?? null) ? $status['exitcode'] : -1;
+            if(is_resource($job['restoreProc'] ?? null)){
+                proc_close($job['restoreProc']);
+            }
+            $job['restoreProc'] = null;
+            self::manager_finishRestoreExtract($id, $exit);
+            return;
+        }
+
+        if($job['phase'] === "cleaning"){
+            // The replaced files (or a failed restore's extracted ones), a bit at a time.
+            foreach($job['deleteDirs'] as $i => $dir){
+                $deleted = is_dir($dir) ? self::deleteSome($dir, 1.0) : true;
+                if($deleted === false){
+                    return;
+                }
+                if($deleted === null){
+                    $job['result'][2][] = "Some files couldn't be deleted from " . $dir . ", delete it when they aren't in use";
+                }
+                unset($job['deleteDirs'][$i]);
+            }
+            self::$serverStats[$id]['state'] = "stopped";
+            [$success, $error, $warnings] = $job['result'];
+            self::manager_finishBackupJob($id, $success, $error, $warnings);
+        }
+    }
+    /**
+     * A restore's folders: [where the backup is extracted to, where the replaced files are moved to], next to the servers in a restoring folder.
+     */
+    private static function restoreDirs(string $id):array|false{
+        $serversDir = self::serverDir();
+        if(!is_string($serversDir) || !files::ensureFolder(self::joinPath($serversDir, "restoring"))){
+            return false;
+        }
+        return [self::joinPath($serversDir, "restoring", $id . "-new"), self::joinPath($serversDir, "restoring", $id . "-old")];
+    }
+    /**
+     * Starts extracting the backup being restored, in the background, next to the server's files.
+     */
+    private static function manager_startRestoreExtract(string $id):void{
+        $job = &self::$backupJobs[$id];
+        $backupsPath = self::settingPath("backupsPath");
+        $archive = is_string($backupsPath) ? self::joinPath($backupsPath, $id, $job['name'] . ".rar") : "";
+        $dirs = self::restoreDirs($id);
+        $rar = e_rar::path();
+        if($archive === "" || !is_file($archive) || $dirs === false || $rar === null){
+            self::manager_finishBackupJob($id, false, $rar === null ? "RAR isn't installed on this PC" : "The backup or its folders couldn't be found, nothing was restored");
+            return;
+        }
+        [$new, $old] = $dirs;
+        // Left by a restore that didn't finish, the server's files are in place either way.
+        foreach([$new, $old] as $dir){
+            if(is_dir($dir) && self::deleteSome($dir, 10.0) !== true){
+                self::manager_finishBackupJob($id, false, $dir . " is left from an earlier restore and couldn't be deleted, nothing was restored");
+                return;
+            }
+        }
+        $free = @disk_free_space(dirname($new));
+        $needs = (int) filesize($archive) + 536870912;
+        if(is_float($free) && $free < $needs){
+            self::manager_finishBackupJob($id, false, "There isn't enough free space to extract the backup: it needs at least " . self::bytesText($needs) . " and there is " . self::bytesText((int) $free) . ", nothing was restored");
+            return;
+        }
+        if(!files::ensureFolder($new)){
+            self::manager_finishBackupJob($id, false, "A folder to extract the backup to couldn't be made, nothing was restored");
+            return;
+        }
+
+        $properties = self::parseServerPropertiesFile($id);
+        $job['propertiesBefore'] = is_array($properties) ? ['server-port' => $properties['server-port'] ?? null, 'server-ip' => $properties['server-ip'] ?? null] : null;
+
+        // x: extract with folders, -o+: overwrite, -y: yes to all. RAR needs the trailing separator to treat it as a folder.
+        $command = cmd::arg($rar) . ' x -o+ -y ' . cmd::arg($archive) . ' ' . cmd::arg(rtrim($new, '\\/') . DIRECTORY_SEPARATOR);
+        $job['restoreProc'] = proc_open($command, [0 => ['pipe', 'r'], 1 => ['file', self::nullDevice(), 'w'], 2 => ['file', self::nullDevice(), 'w']], $pipes);
+        if(!is_resource($job['restoreProc'])){
+            self::manager_finishBackupJob($id, false, "Failed to start extracting the backup, nothing was restored");
+            return;
+        }
+        foreach($pipes as $pipe){
+            @fclose($pipe);
+        }
+        $job['phase'] = "restoring";
+        $job['phaseSince'] = time();
+        self::$serverStats[$id]['state'] = "restoring";
+        self::manager_note($id, 1, "Extracting backup " . $job['name']);
+    }
+    /**
+     * Swaps the extracted backup in for the server's files once RAR has finished, then deletes the replaced ones.
+     */
+    private static function manager_finishRestoreExtract(string $id, int $exit):void{
+        $job = &self::$backupJobs[$id];
+        [$new, $old] = self::restoreDirs($id) ?: ["", ""];
+        $failed = function(string $error) use (&$job, $new):void{
+            $job['phase'] = "cleaning";
+            $job['phaseSince'] = time();
+            $job['deleteDirs'] = [$new];
+            $job['result'] = [false, $error . ", the server wasn't changed", []];
+        };
+        if($exit > 1){
+            $failed("Extracting the backup failed (RAR exit code " . $exit . (in_array($exit, [5, 9], true) ? ", is the disk full?" : "") . ")");
+            return;
+        }
+
+        // Backups have the server's folder at the top. Ones made another way may have its files there instead.
+        $root = null;
+        $entries = array_values(array_diff(scandir($new) ?: [], [".", ".."]));
+        if(count($entries) === 1 && is_file(self::joinPath($new, $entries[0], "mcserversInfo.json"))){
+            $root = self::joinPath($new, $entries[0]);
+        }
+        elseif(is_file(self::joinPath($new, "mcserversInfo.json"))){
+            $root = $new;
+        }
+        if($root === null){
+            $failed("The backup doesn't have a server in it, it may be damaged");
+            return;
+        }
+
+        $serverDir = (string) self::serverDir($id);
+        if(!@rename($serverDir, $old)){
+            $failed("The server's files couldn't be moved out of the way, is a file in its folder open?");
+            return;
+        }
+        if(!@rename($root, $serverDir)){
+            @rename($old, $serverDir);
+            $failed("The backup couldn't be put in place of the server's files");
+            return;
+        }
+        unset(self::$serverPropertiesCache[$id]);
+        self::manager_note($id, 1, "Restored backup " . $job['name']);
+
+        $warnings = [];
+        // The restored files aren't the latest backup, so the next automatic backup isn't skipped as unused.
+        self::setAutoBackupState($id, "usedSinceBackup", true);
+        if(!$job['keepBackup']){
+            $backupsPath = self::settingPath("backupsPath");
+            $archive = is_string($backupsPath) ? self::joinPath($backupsPath, $id, $job['name'] . ".rar") : "";
+            if($archive === "" || !@unlink($archive)){
+                $warnings[] = "Backup " . $job['name'] . " couldn't be deleted";
+            }
+        }
+        // Settings proxies rely on that may be different in the backup.
+        $properties = self::parseServerPropertiesFile($id);
+        if(is_array($job['propertiesBefore'] ?? null) && is_array($properties)){
+            foreach(['server-port' => "port", 'server-ip' => "server-ip"] as $key => $label){
+                $before = $job['propertiesBefore'][$key];
+                $after = $properties[$key] ?? null;
+                if($before !== null && $after !== $before){
+                    $warnings[] = "Its " . $label . " is " . ($after === "" || $after === null ? "blank" : $after) . " in the backup, it was " . ($before === "" ? "blank" : $before) . ". If a proxy sends players to it, check the proxy's setup checks";
+                }
+            }
+        }
+
+        $job['phase'] = "cleaning";
+        $job['phaseSince'] = time();
+        $job['deleteDirs'] = [$old, $new];
+        $job['result'] = [true, "", $warnings];
     }
     /**
      * Warns players before a backup: the job's message (or a standard one) the first time, then at 30, 10, 5 and 1 minutes and 10 seconds.
@@ -7250,9 +7876,30 @@ class mcservers{
         return !in_array($info['version']['type'] ?? "", ["velocity", "waterfall"], true);
     }
     private static function restartWarning(array $job):string{
-        return ($job['kind'] ?? "backup") === "restart" ? "The server is restarting in " : "The server is restarting for a backup in ";
+        return match($job['kind'] ?? "backup"){
+            "restart" => "The server is restarting in ",
+            "restore" => "The server is restarting to restore a backup in ",
+            default => "The server is restarting for a backup in "
+        };
     }
     private static function manager_startBackupJobBackup(string $id):void{
+        if((self::$backupJobs[$id]['kind'] ?? "backup") === "restore"){
+            if(!self::$backupJobs[$id]['backupFirst']){
+                self::manager_startRestoreExtract($id);
+                return;
+            }
+            // A backup by hand of the server as it is now, just in case.
+            $before = self::backupName("manual");
+            self::$backupJobs[$id]['beforeName'] = $before;
+            $result = self::manager_run($id, "backup", $before);
+            if(empty($result['success'])){
+                self::manager_finishBackupJob($id, false, "Failed to back up the server before restoring, nothing was restored: " . ($result['error'] ?? "unknown error"));
+                return;
+            }
+            self::$backupJobs[$id]['phase'] = "backup";
+            self::$backupJobs[$id]['phaseSince'] = time();
+            return;
+        }
         $result = self::manager_run($id, "backup", self::$backupJobs[$id]['name']);
         if(empty($result['success'])){
             self::manager_finishBackupJob($id, false, "Failed to start the backup: " . ($result['error'] ?? "unknown error"));
@@ -7261,19 +7908,35 @@ class mcservers{
         self::$backupJobs[$id]['phase'] = "backup";
         self::$backupJobs[$id]['phaseSince'] = time();
     }
-    private static function manager_finishBackupJob(string $id, bool $success, string $error):void{
+    private static function manager_finishBackupJob(string $id, bool $success, string $error, array $warnings=[]):void{
         $job = self::$backupJobs[$id];
         unset(self::$backupJobs[$id]);
+        if(($job['kind'] ?? "backup") === "restore" && (self::$serverStats[$id]['state'] ?? "") === "restoring"){
+            self::$serverStats[$id]['state'] = "stopped";
+        }
 
         self::$backupResults[$id] = [
+            'kind' => $job['kind'] ?? "backup",
             'name' => $job['name'],
             'success' => $success,
             'error' => $error,
+            'warnings' => $warnings,
+            'beforeName' => $job['beforeName'] ?? null,
             'time' => time()
         ];
 
         if(($job['kind'] ?? "backup") === "restart"){
             // Nothing to report, starting it again below is the rest of the job.
+        }
+        elseif(($job['kind'] ?? "backup") === "restore"){
+            if($success){
+                foreach($warnings as $warning){
+                    self::manager_note($id, 2, $warning);
+                }
+            }
+            else{
+                self::manager_note($id, 3, "Restoring backup " . $job['name'] . " failed: " . $error);
+            }
         }
         elseif($success){
             self::manager_note($id, 1, "Backup " . $job['name'] . " finished");
@@ -7309,17 +7972,8 @@ class mcservers{
         }
 
         self::setAutoBackupState($id, "usedSinceBackup", false);
-
-        $backupsPath = self::settingPath("backupsPath");
-        if(is_string($backupsPath) && is_string($name)){
-            $latestFile = self::joinPath($backupsPath, "latestBackups.json");
-            $latestBackups = json::readFile($latestFile, true, []);
-            if(is_array($latestBackups)){
-                $latestBackups[$id] = $name;
-                if(!json::writeFile($latestFile, $latestBackups, true)){
-                    mklog(2, "Failed to write latest backups list");
-                }
-            }
+        if(is_string($name)){
+            self::setAutoBackupState($id, "latest", $name);
         }
     }
     /**
