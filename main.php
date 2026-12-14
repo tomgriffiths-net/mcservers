@@ -2636,7 +2636,7 @@ class mcservers{
                 mklog(1, 'Creating backup ' . $backupName . ' of server ' . $id);
             }
 
-            if(!files::ensureFolder(dirname($backupNameFile))){
+            if(!self::ensureDir(dirname($backupNameFile))){
                 return [
                     'success' => false,
                     'error' => "Failed to create the backups folder"
@@ -4399,7 +4399,7 @@ class mcservers{
     // The moves, kept as files on the main PC so the moving process and the communicator can both read them.
     private static function moveFolder(string ...$parts):string|false{
         $serversDir = self::serverDir();
-        if(!is_string($serversDir) || !files::ensureFolder(self::joinPath($serversDir, "moving"))){
+        if(!is_string($serversDir) || !self::ensureDir(self::joinPath($serversDir, "moving"))){
             return false;
         }
         return self::joinPath($serversDir, "moving", ...$parts);
@@ -4414,7 +4414,7 @@ class mcservers{
     }
     private static function moveWriteJob(array $job):bool{
         $folder = self::moveFolder("jobs");
-        if(!is_string($folder) || !files::ensureFolder($folder)){
+        if(!is_string($folder) || !self::ensureDir($folder)){
             return false;
         }
         $job['updatedAt'] = time();
@@ -4976,12 +4976,12 @@ class mcservers{
         if(is_float($free) && $free < $totalBytes + 536870912){
             return ['success' => false, 'error' => self::thisPcName() . " hasn't got enough free space: it needs " . self::bytesText($totalBytes + 536870912) . " and has " . self::bytesText((int) $free)];
         }
-        if(!files::ensureFolder($in)){
+        if(!self::ensureDir($in)){
             return ['success' => false, 'error' => "A folder for it couldn't be made on " . self::thisPcName()];
         }
         foreach($dirs as $dir){
             $path = self::movePath($in, $dir);
-            if($path === null || !files::ensureFolder($path)){
+            if($path === null || !self::ensureDir($path)){
                 return ['success' => false, 'error' => "The folder " . (is_string($dir) ? $dir : "?") . " couldn't be made on " . self::thisPcName()];
             }
         }
@@ -5007,7 +5007,7 @@ class mcservers{
             if(md5($data) !== $md5){
                 return ['success' => false, 'error' => "Part of " . $path . " was damaged on the way"];
             }
-            if(!files::ensureFolder(dirname($file))){
+            if(!self::ensureDir(dirname($file))){
                 return ['success' => false, 'error' => "The folder for " . $path . " couldn't be made on " . self::thisPcName()];
             }
             $handle = @fopen($file, "c+b");
@@ -6830,7 +6830,7 @@ class mcservers{
         if(!is_array(toml::parse($new))){
             return "the new proxy-compatible-forge.toml couldn't be read back, it wasn't changed";
         }
-        if(!files::ensureFolder(dirname($file)) || !self::writeFileSafely($file, $new)){
+        if(!self::ensureDir(dirname($file)) || !self::writeFileSafely($file, $new)){
             return "proxy-compatible-forge.toml couldn't be saved";
         }
         return "";
@@ -7060,7 +7060,7 @@ class mcservers{
      */
     private static function backupsMarker():?array{
         $backupsPath = self::settingPath("backupsPath");
-        if(!is_string($backupsPath) || !files::ensureFolder($backupsPath)){
+        if(!is_string($backupsPath) || !self::ensureDir($backupsPath)){
             return null;
         }
         $file = self::joinPath($backupsPath, self::BACKUPS_MARKER);
@@ -7278,7 +7278,8 @@ class mcservers{
             'windows' => PHP_OS_FAMILY === "Windows",
             'backupsFolder' => self::backupsFolder($id),
             'oneDrive' => self::managedOneDriveFolder(),
-            'oneDriveBy' => null,
+            // Another PC that looks after the folder's OneDrive things, when it is shared, see managedOneDriveFolder().
+            'oneDriveBy' => ($by = self::backupsMarker()['oneDriveBy'] ?? null) !== self::thisPcName() ? $by : null,
             'backupsMarker' => self::backupsMarker()['id'] ?? null
         ];
     }
@@ -7445,7 +7446,7 @@ class mcservers{
         if(is_string($latest[$id] ?? null)){
             $state['latest'] = $latest[$id];
         }
-        if($state !== [] && files::ensureFolder($folder)){
+        if($state !== [] && self::ensureDir($folder)){
             self::writeFileSafely($file, (string) json_encode($state, JSON_PRETTY_PRINT));
         }
         return $state;
@@ -7460,7 +7461,7 @@ class mcservers{
             return;
         }
         $state[$key] = $value;
-        if(!files::ensureFolder($folder) || !self::writeFileSafely(self::joinPath($folder, "backupState.json"), (string) json_encode($state, JSON_PRETTY_PRINT))){
+        if(!self::ensureDir($folder) || !self::writeFileSafely(self::joinPath($folder, "backupState.json"), (string) json_encode($state, JSON_PRETTY_PRINT))){
             mklog(2, "Failed to save the backup state of server " . $id);
         }
     }
@@ -7717,7 +7718,7 @@ class mcservers{
      */
     private static function restoreDirs(string $id):array|false{
         $serversDir = self::serverDir();
-        if(!is_string($serversDir) || !files::ensureFolder(self::joinPath($serversDir, "restoring"))){
+        if(!is_string($serversDir) || !self::ensureDir(self::joinPath($serversDir, "restoring"))){
             return false;
         }
         return [self::joinPath($serversDir, "restoring", $id . "-new"), self::joinPath($serversDir, "restoring", $id . "-old")];
@@ -7749,7 +7750,7 @@ class mcservers{
             self::manager_finishBackupJob($id, false, "There isn't enough free space to extract the backup: it needs at least " . self::bytesText($needs) . " and there is " . self::bytesText((int) $free) . ", nothing was restored");
             return;
         }
-        if(!files::ensureFolder($new)){
+        if(!self::ensureDir($new)){
             self::manager_finishBackupJob($id, false, "A folder to extract the backup to couldn't be made, nothing was restored");
             return;
         }
@@ -8246,7 +8247,7 @@ class mcservers{
             return false;
         }
 
-        if(!files::ensureFolder(self::joinPath($serversDir, "deleted"))){
+        if(!self::ensureDir(self::joinPath($serversDir, "deleted"))){
             mklog(2, 'Failed to make deleted folder');
             return false;
         }
@@ -8306,7 +8307,7 @@ class mcservers{
             return false;
         }
 
-        if(!files::ensureFolder($path)){
+        if(!self::ensureDir($path)){
             return false;
         }
 
@@ -8330,7 +8331,31 @@ class mcservers{
      */
     private static function joinPath(string ...$parts):string{
         $path = implode(DIRECTORY_SEPARATOR, array_filter($parts, fn($part) => $part !== ""));
-        return str_replace(['\\', '/'], DIRECTORY_SEPARATOR, $path);
+        $path = str_replace(['\\', '/'], DIRECTORY_SEPARATOR, $path);
+        // A part ending in a separator, such as a drive's root (M:\), would otherwise double it. A network path's leading \\ stays.
+        return DIRECTORY_SEPARATOR === "\\" ? preg_replace('#(?<!^)[\\\\/]{2,}#', "\\\\", $path) : preg_replace('#/{2,}#', "/", $path);
+    }
+    /**
+     * Makes sure a folder exists, making its parents one at a time. PHP's own recursive mkdir can try to make the root of a mapped network drive
+     * or share (M:\ or \\server\share), which fails with "File exists" or "Invalid argument" warnings.
+     */
+    private static function ensureDir(string $dir):bool{
+        $dir = self::joinPath($dir);
+        if(is_dir($dir)){
+            return true;
+        }
+        if(file_exists($dir)){
+            return false;
+        }
+        $parent = dirname($dir);
+        if($parent === $dir || $parent === "." || $parent === ""){
+            return false; // A root that doesn't exist, such as a drive that isn't there
+        }
+        if(!self::ensureDir($parent)){
+            return false;
+        }
+        mklog(0, "Creating directory " . $dir);
+        return @mkdir($dir) || is_dir($dir);
     }
     /**
      * Reads a path setting, a setting saved on Windows with backslashes still works on Linux.
