@@ -4076,9 +4076,11 @@ class mcservers{
     public static function nodeHello():array{
         $info = json::readFile('packages/mcservers/information.json');
         $communicatorServer = json::readFile('packages/communicator_server/information.json');
+        $communicator = json::readFile('packages/communicator/information.json');
         return [
             'mcservers' => is_array($info) ? (string) ($info['version'] ?? "") : "",
             'communicatorServer' => is_array($communicatorServer) ? (string) ($communicatorServer['version'] ?? "") : "",
+            'communicator' => is_array($communicator) ? (string) ($communicator['version'] ?? "") : "",
             'name' => class_exists('communicator') ? communicator::getName() : "",
             'os' => PHP_OS_FAMILY,
             'servers' => array_map('strval', self::allServers() ?: [])
@@ -4273,8 +4275,11 @@ class mcservers{
      * Proxies that use it, or that it is, are given its new address once it has moved.
      */
     private const MOVE_LOCK_FILE = "mcservers-moving.json";
-    // communicator::send copies what is left of a message for every 8 KB it sends, which gets slow for messages of several MB, so pieces are kept to 1 MB.
-    private const MOVE_PIECE_BYTES = 1048576;
+    // Each request has a cost of its own (on Windows around 12 ms between two PCs), so pieces are 8 MB, which a request takes several of when
+    // they are small files. communicator before 1.10.1 copies what is left of a message for every 8 KB it sends, which gets slow for messages
+    // of several MB, and mcservers before 1.37.0 takes pieces of up to 1 MB, so with either on the other PC pieces are 1 MB.
+    private const MOVE_PIECE_BYTES = 8388608;
+    private const MOVE_SMALL_PIECE_BYTES = 1048576;
     private const MOVE_DONE_STATES = ["done", "failed"];
 
     /**
@@ -4317,10 +4322,15 @@ class mcservers{
             return $fail(ucfirst(self::pcLabel($to)) . " can't be reached");
         }
         // Both PCs need to know how to move servers, and the one receiving it a communicator_server that doesn't keep every piece in memory.
+        $pieceBytes = self::MOVE_PIECE_BYTES;
         foreach([$from, $to] as $pc){
             $hello = $pc === "" ? self::nodeHello() : (self::nodeForward($pc, "nodeHello", [])['result'] ?? null);
             if(!is_array($hello) || version_compare((string) ($hello['mcservers'] ?? "0"), "1.33.0", "<")){
                 return $fail(ucfirst(self::pcLabel($pc)) . " needs mcservers 1.33.0 or newer to move servers");
+            }
+            // The main PC's own side is read or written by the moving process itself, without its communicator.
+            if($pc !== "" && (version_compare((string) ($hello['mcservers'] ?? "0"), "1.37.0", "<") || version_compare((string) ($hello['communicator'] ?? "0"), "1.10.1", "<"))){
+                $pieceBytes = self::MOVE_SMALL_PIECE_BYTES;
             }
             if($pc === $to && version_compare((string) ($hello['communicatorServer'] ?? "0"), "1.19.2", "<")){
                 return $fail(ucfirst(self::pcLabel($pc)) . " needs communicator_server 1.19.2 or newer to receive a server, older versions keep every piece of it in memory until PHP-CLI is restarted");
@@ -4342,6 +4352,7 @@ class mcservers{
             'token' => $token, 'id' => $id, 'name' => (string) ($lock['name'] ?? $id), 'from' => $from, 'to' => $to,
             'state' => "starting", 'error' => "", 'warnings' => [],
             'files' => 0, 'totalBytes' => 0, 'doneBytes' => 0, 'backups' => (int) ($lock['backups'] ?? 0), 'backupBytes' => (int) ($lock['backupBytes'] ?? 0),
+            'pieceBytes' => $pieceBytes,
             'detached' => false, 'attached' => false, 'mainServer' => false,
             'startedAt' => time(), 'updatedAt' => time(), 'finishedAt' => null
         ];
@@ -4469,7 +4480,9 @@ class mcservers{
      * so the steps always run in a communicator, where the server manager is.
      */
     private static function moveCall(string $pc, string $action, array $args):array{
-        if($pc === "" && !self::$isMoveWorker){
+        // Reading and writing the files only needs the files and the lock file, so the moving process does the main PC's side itself,
+        // which saves a request through the communicator for every piece.
+        if($pc === "" && (!self::$isMoveWorker || in_array($action, ["moveRead", "moveWrite"], true))){
             $result = self::nodeLocal($action, $args);
             return is_array($result) ? $result : ['success' => false, 'error' => $action . " failed"];
         }
@@ -4658,7 +4671,8 @@ class mcservers{
                 $save(['state' => "copying", 'files' => count($files), 'totalBytes' => $total, 'doneBytes' => 0]);
                 $step($to, "moveBegin", [$id, $token, $list['dirs'] ?? [], $total]);
 
-                // Pieces of files, together up to 1 MB a request, so small files go many at a time.
+                // Pieces of files, together up to 8 MB a request (see MOVE_PIECE_BYTES), so small files go many at a time.
+                $pieceBytes = min(self::MOVE_PIECE_BYTES, max(65536, (int) ($job['pieceBytes'] ?? self::MOVE_SMALL_PIECE_BYTES)));
                 $done = 0;
                 $lastSave = microtime(true);
                 $batch = [];
@@ -4689,8 +4703,8 @@ class mcservers{
                     [$path, $size, $mtime] = [(string) $file[0], (int) $file[1], (int) $file[2]];
                     $offset = 0;
                     do{
-                        $length = min(self::MOVE_PIECE_BYTES, $size - $offset);
-                        if($batch !== [] && ($batchBytes + $length > self::MOVE_PIECE_BYTES || count($batch) >= 500)){
+                        $length = min($pieceBytes, $size - $offset);
+                        if($batch !== [] && ($batchBytes + $length > $pieceBytes || count($batch) >= 500)){
                             $send();
                         }
                         $batch[] = [$path, $offset, $length, $size, $mtime];
