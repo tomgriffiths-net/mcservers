@@ -8337,19 +8337,21 @@ class mcservers{
     }
     /**
      * Makes sure a folder exists, making its parents one at a time. PHP's own recursive mkdir can try to make the root of a mapped network drive
-     * or share (M:\ or \\server\share), which fails with "File exists" or "Invalid argument" warnings.
+     * or share (M:\ or \\server\share), which fails with "File exists" or "Invalid argument" warnings, as PHP can't tell such a root exists.
      */
     private static function ensureDir(string $dir):bool{
         $dir = self::joinPath($dir);
         if(is_dir($dir)){
             return true;
         }
-        if(file_exists($dir)){
-            return false;
-        }
         $parent = dirname($dir);
         if($parent === $dir || $parent === "." || $parent === ""){
-            return false; // A root that doesn't exist, such as a drive that isn't there
+            // PHP on Windows can't stat the root of a network share (\\server\share, or a drive mapped to one such as M:\), so is_dir() says
+            // it isn't there. It can be listed though.
+            return @scandir($dir) !== false;
+        }
+        if(file_exists($dir)){
+            return false;
         }
         if(!self::ensureDir($parent)){
             return false;
