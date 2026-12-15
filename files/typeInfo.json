@@ -29,6 +29,8 @@
         "setup": {
             "jarPathFunction": "minecraft_releases_api::filePath('<version>', false, true)",
             "installerFunction": false,
+            "installedFile": false,
+            "versionFiles": {},
             "startServerToMakeConfigFiles": false
         },
         "abilities": {
@@ -63,7 +65,11 @@
             },
             "setup": {
                 "installerFunction": "forge_installer::installForge('<version>', '<specialversion>', '<serverdiresc>');",
-                "jarPathFunction": false
+                "jarPathFunction": false,
+                "installedFile": "libraries/net/minecraftforge/forge/<version>-<specialversion>/<ifwindows:win:unix>_args.txt",
+                "versionFiles": {
+                    "libraries": "libraries/net/minecraftforge/forge/<version>-<specialversion>"
+                }
             },
             "abilities": {
                 "mods": true
@@ -73,6 +79,41 @@
             "run": {
                 "jarFile": "forge-<version>-<specialversion>-shim.jar",
                 "customArgs": ""
+            },
+            "setup": {
+                "installedFile": "forge-<version>-<specialversion>-shim.jar",
+                "versionFiles": {
+                    "shim": "forge-<version>-<specialversion>-shim.jar"
+                }
+            }
+        },
+        "neoforge": {
+            "run": {
+                "maxMem": 4096,
+                "jarFile": false,
+                "customArgs": "<file:libraries/net/neoforged/forge/<version>-<specialversion>/<ifwindows:win:unix>_args.txt>"
+            },
+            "setup": {
+                "installerFunction": "neoforge_installer::installNeoForge('<version>', '<specialversion>', '<serverdiresc>');",
+                "jarPathFunction": false,
+                "installedFile": "libraries/net/neoforged/forge/<version>-<specialversion>/<ifwindows:win:unix>_args.txt",
+                "versionFiles": {
+                    "libraries": "libraries/net/neoforged/forge/<version>-<specialversion>"
+                }
+            },
+            "abilities": {
+                "mods": true
+            }
+        },
+        "neoforge:1.20.2": {
+            "run": {
+                "customArgs": "<file:libraries/net/neoforged/neoforge/<specialversion>/<ifwindows:win:unix>_args.txt>"
+            },
+            "setup": {
+                "installedFile": "libraries/net/neoforged/neoforge/<specialversion>/<ifwindows:win:unix>_args.txt",
+                "versionFiles": {
+                    "libraries": "libraries/net/neoforged/neoforge/<specialversion>"
+                }
             }
         },
         "paper+velocity+waterfall": {
@@ -165,10 +206,22 @@
             "exactJavaVersion": "mcservers::minecraftJavaVersion('<version>')"
         },
         "forge": {
-            "version": "array_key_first(forge_installer::listVersions())",
-            "listVersions": "array_keys(forge_installer::listVersions())",
-            "specialVersion": "forge_installer::listVersions()['<version>'][0]",
-            "listSpecialVersions": "forge_installer::listVersions()['<version>']",
+            "version": "forge_installer::listMinecraftVersions()[0]",
+            "listVersions": "forge_installer::listMinecraftVersions()",
+            "specialVersion": "forge_installer::defaultBuild('<version>')",
+            "listSpecialVersions": "forge_installer::listSpecialVersions('<version>')",
+            "exactJavaVersion": "mcservers::minecraftJavaVersion('<version>')",
+            "recommendedSpecialVersion": "forge_installer::recommendedBuild('<version>')"
+        },
+        "neoforge": {
+            "version": "neoforge_installer::latestMinecraftVersion('<channel>')",
+            "listVersions": "neoforge_installer::listMinecraftVersions('<channel>')",
+            "specialVersion": "neoforge_installer::defaultBuild('<version>', '<channel>')",
+            "listSpecialVersions": "neoforge_installer::listSpecialVersions('<version>', '<channel>')",
+            "channels": [
+                "stable",
+                "beta"
+            ],
             "exactJavaVersion": "mcservers::minecraftJavaVersion('<version>')"
         },
         "paper": {
@@ -185,7 +238,22 @@
             "customArgs": "implode(' ', papermc_downloads_api_v3::customJavaInfo('<type>','<version>')['flags']['recommended'])",
             "exactJavaVersion": "mcservers::minecraftJavaVersion('<version>')"
         },
-        "velocity+waterfall": {
+        "velocity": {
+            "version": "mcservers::papermcVersionsWithBuilds('<type>', '<channel>')[0]",
+            "listVersions": "mcservers::papermcVersionsWithBuilds('<type>', '<channel>')",
+            "specialVersion": "max(papermc_downloads_api_v3::listBuilds('<type>','<version>','<channel>'))",
+            "specialVersionSuccessType": "integer",
+            "listSpecialVersions": "papermc_downloads_api_v3::listBuilds('<type>','<version>','<channel>')",
+            "channels": [
+                "recommended",
+                "stable",
+                "beta",
+                "alpha"
+            ],
+            "customArgs": "implode(' ', papermc_downloads_api_v3::customJavaInfo('<type>','<version>')['flags']['recommended'])",
+            "minimumJavaVersion": "papermc_downloads_api_v3::customJavaInfo('<type>','<version>')['version']['minimum']"
+        },
+        "waterfall": {
             "version": "papermc_downloads_api_v3::listVersions('<type>')[0]",
             "listVersions": "papermc_downloads_api_v3::listVersions('<type>')",
             "specialVersion": "max(papermc_downloads_api_v3::listBuilds('<type>','<version>','<channel>'))",

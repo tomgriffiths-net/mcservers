@@ -631,6 +631,16 @@ class mcservers{
         return self::writeServerPropertiesFile($id, $data);
     }
     //Server creation
+    private static $lastCreateError = "";
+    private static $createWorkers = []; // id => process making it, see queueCreate()
+    /**
+     * Logs why making a server failed, and keeps it for creationStatus().
+     */
+    private static function createFailed(string $error):bool{
+        self::$lastCreateError = $error;
+        mklog(2, $error);
+        return false;
+    }
     /**
      * Creates a minecraft server.
      *
@@ -639,14 +649,16 @@ class mcservers{
      * @return string|false The id of the server on success or false on failure.
      */
     public static function createServer(array $version=[], array $serverData=[], ?string $id=null):string|false{
+        self::$lastCreateError = "";
         if($id !== null && (preg_match('/^\d{3}$/', $id) !== 1 || $id === "000")){
-            mklog(2, "Invalid server id " . $id);
-            return false;
+            return self::createFailed("Invalid server id " . $id);
         }
         $version = self::makeVersionInfo($version);
         if(!is_array($version)){
-            mklog(2, "Failed to populate version information");
-            return false;
+            return self::createFailed("Failed to populate version information");
+        }
+        if(!self::validVersionInfo($version)){
+            return self::createFailed("The version has characters a version can't have");
         }
 
         $customArgsWereSpecified = isset($serverData['run']['customArgs']) && is_string($serverData['run']['customArgs']);
@@ -656,11 +668,10 @@ class mcservers{
 
         $defaultServerData = self::serverTypeInfo($version['type'], $version['version'], $version['specialVersion']);
         if(!is_array($defaultServerData)){
-            mklog(2, "Unknown server type " . $version['type']);
-            return false;
+            return self::createFailed("Unknown server type " . $version['type']);
         }
         unset($version);
-        $defaultServerData['name'] = ucfirst($defaultServerData['version']['type']) . " Server " . date("Y-m-d H:i:s");
+        $defaultServerData['name'] = (['neoforge' => "NeoForge"][$defaultServerData['version']['type']] ?? ucfirst($defaultServerData['version']['type'])) . " Server " . date("Y-m-d H:i:s");
 
         $serverData = self::appendData($defaultServerData, $serverData);
         unset($defaultServerData);
@@ -670,14 +681,14 @@ class mcservers{
         // The main PC chooses ids when there are nodes, so they are unique across PCs.
         if($id !== null){
             if(file_exists(self::joinPath($serversPath, $id))){
-                mklog(2, "Server " . $id . " already exists on this PC");
-                return false;
+                return self::createFailed("Server " . $id . " already exists on this PC");
             }
             $server = $id;
         }
+        $retired = $id === null ? array_map('strval', array_keys(self::retiredIds())) : [];
         while($id === null && $server < 999){
             $server = str_pad($server,3,"0",STR_PAD_LEFT);
-            if(file_exists(self::joinPath($serversPath, $server))){
+            if(file_exists(self::joinPath($serversPath, $server)) || in_array($server, $retired, true)){
                 $server ++;
             }
             else{
@@ -686,8 +697,7 @@ class mcservers{
         }
 
         if(is_int($server)){
-            mklog(2, 'It is suspected that the maximum number of servers has been reached (999)');
-            return false;
+            return self::createFailed('It is suspected that the maximum number of servers has been reached (999)');
         }
 
         mklog(1, 'Creating server with id ' . $server);
@@ -695,19 +705,45 @@ class mcservers{
         $serverDir = self::joinPath($serversPath, $server);
         
         if(!files::mkFolder($serverDir)){
-            mklog(2, 'Failed to create server folder');
-            return false;
+            return self::createFailed('Failed to create server folder');
         }
+        // A server that couldn't be made is deleted, so its id can be used again.
+        $abandon = function(string $error) use ($serverDir, $server):bool{
+            // An installer's output is kept next to the file saying how making the server went, as the folder is deleted.
+            $installerLog = self::joinPath($serverDir, "installer.log");
+            $stateFile = self::creationStateFile($server);
+            if(is_file($installerLog) && $stateFile !== ""){
+                $kept = substr($stateFile, 0, -strlen(".json")) . "-installer.log";
+                if(@rename($installerLog, $kept)){
+                    $error = str_contains($error, $installerLog) ? str_replace($installerLog, $kept, $error) : $error . " (the installer's output is in " . $kept . ")";
+                }
+            }
+            self::createFailed($error);
+            $tries = 0;
+            do{
+                $deleted = self::deleteSome($serverDir, 10.0);
+            }while($deleted === false && ++$tries < 30);
+            if($deleted === true){
+                @rmdir($serverDir);
+            }
+            if(is_dir($serverDir)){
+                mklog(2, "Couldn't delete " . $serverDir . " of the server that couldn't be made, delete it so its id can be used again");
+            }
+            return false;
+        };
 
         if(is_string($serverData['setup']['installerFunction'])){
             if(!self::saferEval(self::tagServerInfo($serverData['setup']['installerFunction'], $serverData['version'], $serverDir))){
-                mklog(2, "Failed to run installerFunction");
-                return false;
+                return $abandon(self::installerError($serverData['setup']['installerFunction']));
+            }
+            $installed = self::installedFile($serverData, $serverData['version'], $serverDir);
+            if($installed !== null && !is_file($installed)){
+                return $abandon("The installer finished, but " . $installed . " isn't there");
             }
         }
 
         if(!self::runJarPathFunction($serverData, $serverDir)){
-            return false;
+            return $abandon("Failed to get the server's jar");
         }
 
         $serverData = self::setJavaVersions($serverData);
@@ -718,22 +754,19 @@ class mcservers{
 
         if($serverData['spec']['hasEula']){
             if(!files::mkFile(self::joinPath($serverDir, "eula.txt"), "eula=true")){
-                mklog(2, "Failed to write eula.txt");
-                return false;
+                return $abandon("Failed to write eula.txt");
             }
         }
 
         if(!self::setServerInfo($server, $serverData)){
-            mklog(2, 'Failed to save server information');
-            return false;
+            return $abandon('Failed to save server information');
         }
 
         if($serverData['setup']['startServerToMakeConfigFiles']){
             mklog(1, "Pre-running server " . $server . " to generate config files");
 
             if(!self::manage($server, "start", "prerun")){
-                mklog(2, "Failed to pre-start server " . $server);
-                return false;
+                return self::createFailed("Failed to pre-start server " . $server);
             }
 
             foreach(["online", "stopped"] as $state){
@@ -743,15 +776,13 @@ class mcservers{
                     $tries ++;
 
                     if($tries > 60){
-                        mklog(2, "Failed to pre-start server " . $server . " (waiting for " . $state . ")");
-                        return false;
+                        return self::createFailed("Failed to pre-start server " . $server . " (waiting for " . $state . ")");
                     }
                 }
 
                 if($state === "online"){
                     if(!self::stop($server)){
-                        mklog(2, "Failed to pre-start server " . $server . " (sending stop command)");
-                        return false;
+                        return self::createFailed("Failed to pre-start server " . $server . " (sending stop command)");
                     }
                 }
             }
@@ -778,8 +809,7 @@ class mcservers{
             ];
 
             if(!self::editServerPropertiesFile($server, $newProperties)){
-                mklog(2, "Failed to edit server.properties");
-                return false;
+                return self::createFailed("Failed to edit server.properties");
             }
         }
 
@@ -790,8 +820,7 @@ class mcservers{
         ] as $setting => $value){
             if(isset($serverData['specialSettings'][$setting]) && is_array($serverData['specialSettings'][$setting])){
                 if(!self::specialSetting($server, $setting, "write", $value, true, true)){
-                    mklog(2, "Failed to edit custom " . $setting . " setting");
-                    return false;
+                    return self::createFailed("Failed to edit custom " . $setting . " setting");
                 }
             }
         }
@@ -799,7 +828,9 @@ class mcservers{
         return $server;
     }
     /**
-     * Updates a server.
+     * Updates a server. Types made with an installer (Forge and NeoForge) run the new version's installer in the server's folder,
+     * which can take minutes: the website does that in the background with the queueUpdate action instead, which stops the server first.
+     * Run it while the server is stopped.
      *
      * @param string $id The id of the minecraft server.
      * @param array $version An array optionally specifying the version, special version or channel to use for the update.
@@ -807,28 +838,84 @@ class mcservers{
      * @return boolean Weather the update was successful or not.
      */
     public static function updateServer(string $id, array $version=[], bool $keepArgs=false):bool{
+        $result = self::updateServerResult($id, $version, $keepArgs);
+        if(!$result['success']){
+            mklog(2, "Failed to update server " . $id . ": " . $result['error']);
+        }
+        foreach($result['warnings'] as $warning){
+            mklog(2, "Server " . $id . ": " . $warning);
+        }
+        return $result['success'];
+    }
+    /**
+     * Updates a server, see updateServer().
+     *
+     * @return array ['success' => bool, 'error' => why it failed, 'warnings' => things that went wrong after it was updated, 'version' => the version it is now].
+     */
+    private static function updateServerResult(string $id, array $version=[], bool $keepArgs=false):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'warnings' => [], 'version' => null];
+
         $serverData = self::serverInfo($id);
         if(!is_array($serverData)){
-            return false;
+            return $fail("Server " . $id . " couldn't be found");
         }
-
-        $version['type'] = $serverData['version']['type'];
-
-        $serverData['version'] = self::makeVersionInfo($version);
-
-        if(!is_array($serverData['version']) || $serverData['version']['type'] !== $version['type']){
-            return false;
-        }
-
-        unset($version);
-
         $serverDir = self::serverDir($id);
         if(!is_string($serverDir)){
-            return false;
+            return $fail("Server " . $id . "'s folder couldn't be found");
         }
 
+        $oldVersion = $serverData['version'];
+        $version['type'] = $oldVersion['type'];
+        $newVersion = self::makeVersionInfo($version);
+        if(!is_array($newVersion) || $newVersion['type'] !== $version['type']){
+            return $fail("The version to update to couldn't be found");
+        }
+        if(!self::validVersionInfo($newVersion)){
+            return $fail("The version to update to has characters a version can't have");
+        }
+        unset($version);
+
+        $oldType = self::serverTypeInfo($oldVersion['type'], (string) $oldVersion['version'], $oldVersion['specialVersion'] ?? "", false);
+        $newType = self::serverTypeInfo($newVersion['type'], $newVersion['version'], $newVersion['specialVersion']);
+        if(!is_array($newType) || !is_array($oldType)){
+            return $fail("Unknown server type " . $newVersion['type']);
+        }
+
+        // How the type is set up comes from typeInfo.json as it is now, for servers made by older versions of mcservers.
+        foreach(['installerFunction', 'jarPathFunction', 'installedFile', 'versionFiles'] as $key){
+            $serverData['setup'][$key] = $newType['setup'][$key] ?? false;
+        }
+        $serverData['version'] = $newVersion;
+
+        if(is_string($newType['setup']['installerFunction'])){
+            // The installer adds the new version next to the old one, so if it fails the server still starts as it was.
+            if(!self::saferEval(self::tagServerInfo($newType['setup']['installerFunction'], $newVersion, $serverDir))){
+                return $fail(self::installerError($newType['setup']['installerFunction']));
+            }
+            $installed = self::installedFile($newType, $newVersion, $serverDir);
+            if($installed !== null && !is_file($installed)){
+                return $fail("The installer finished, but " . $installed . " isn't there");
+            }
+        }
         if(!self::runJarPathFunction($serverData, $serverDir)){
-            return false;
+            return $fail("The new version's jar couldn't be downloaded or copied to the server");
+        }
+
+        // Some versions of a type start differently, e.g. Forge from 1.20.3 starts from a shim jar instead of an arguments file.
+        $oldRun = $oldType['run'];
+        $newRun = $newType['run'];
+        if($serverData['run']['jarFile'] === $oldRun['jarFile'] && $oldRun['jarFile'] !== $newRun['jarFile']){
+            $serverData['run']['jarFile'] = $newRun['jarFile'];
+        }
+        if(is_string($oldRun['customArgs']) && is_string($newRun['customArgs']) && $oldRun['customArgs'] !== $newRun['customArgs']){
+            $customArgs = (string) $serverData['run']['customArgs'];
+            if($oldRun['customArgs'] !== "" && str_contains($customArgs, $oldRun['customArgs'])){
+                $customArgs = str_replace($oldRun['customArgs'], $newRun['customArgs'], $customArgs);
+            }
+            elseif($oldRun['customArgs'] === "" && !str_contains($customArgs, $newRun['customArgs'])){
+                $customArgs = $newRun['customArgs'] . " " . $customArgs;
+            }
+            $serverData['run']['customArgs'] = trim(preg_replace('/ {2,}/', ' ', $customArgs));
         }
 
         if(!$keepArgs){
@@ -841,7 +928,95 @@ class mcservers{
 
         $serverData = self::setJavaVersions($serverData);
 
-        return self::setServerInfo($id, $serverData);
+        if(!self::setServerInfo($id, $serverData)){
+            return $fail("The server's settings couldn't be saved");
+        }
+
+        // The old version's own files, which nothing uses now. The pre-update backup has them.
+        $warnings = [];
+        if(is_string($newType['setup']['installerFunction'])){
+            $newFiles = self::versionFiles($newType, $newVersion, $serverDir);
+            foreach(self::versionFiles($oldType, $oldVersion, $serverDir) as $key => $old){
+                if(($newFiles[$key] ?? null) === $old || !file_exists($old)){
+                    continue;
+                }
+                if(is_dir($old)){
+                    $tries = 0;
+                    do{
+                        $deleted = self::deleteSome($old, 10.0);
+                    }while($deleted === false && ++$tries < 30);
+                }
+                else{
+                    $deleted = @unlink($old);
+                }
+                if($deleted !== true){
+                    $warnings[] = "The old version's " . $old . " couldn't be deleted, it isn't needed now";
+                }
+            }
+        }
+
+        return ['success' => true, 'error' => "", 'warnings' => $warnings, 'version' => $newVersion];
+    }
+    /**
+     * Why a type's installer failed: its package's lastError() (forge_installer 1.6.0, neoforge_installer), if it has one.
+     *
+     * @param string $installerFunction The type's installerFunction, e.g. "forge_installer::installForge(...);".
+     */
+    private static function installerError(string $installerFunction):string{
+        if(preg_match('/^\s*([A-Za-z_][A-Za-z0-9_]*)::/', $installerFunction, $match) === 1 && class_exists($match[1], false) && method_exists($match[1], 'lastError')){
+            $error = $match[1]::lastError();
+            if(is_string($error) && $error !== ""){
+                return $error;
+            }
+        }
+        return "The installer failed, see installer.log in the server's folder";
+    }
+    /**
+     * Whether a version's type, version and special version can safely be put in file names and the type's functions.
+     */
+    private static function validVersionInfo(array $version):bool{
+        foreach(['type', 'version', 'specialVersion'] as $key){
+            $value = $version[$key] ?? null;
+            if(is_int($value)){
+                continue;
+            }
+            if(!is_string($value) || ($value !== "" && preg_match('/^[A-Za-z0-9][A-Za-z0-9._+-]{0,99}$/', $value) !== 1)){
+                return false;
+            }
+        }
+        return $version['type'] !== "" && $version['version'] !== "";
+    }
+    /**
+     * The file a server made with an installer starts from once a version is installed, see installedFile in typeInfo.json.
+     *
+     * @return string|null The full path, or null if the type doesn't say.
+     */
+    private static function installedFile(array $typeInfo, array $version, string $serverDir):?string{
+        $file = $typeInfo['setup']['installedFile'] ?? false;
+        if(!is_string($file) || $file === ""){
+            return null;
+        }
+        return self::joinPath($serverDir, self::tagServerInfo($file, $version, $serverDir));
+    }
+    /**
+     * Files and folders in a server's folder that belong to one version of its type, see versionFiles in typeInfo.json.
+     *
+     * @return array name => full path, only those inside the server's folder.
+     */
+    private static function versionFiles(array $typeInfo, array $version, string $serverDir):array{
+        $files = [];
+        foreach(is_array($typeInfo['setup']['versionFiles'] ?? null) ? $typeInfo['setup']['versionFiles'] : [] as $key => $file){
+            if(!is_string($file) || $file === ""){
+                continue;
+            }
+            $file = self::tagServerInfo($file, $version, $serverDir);
+            // Only inside the server's folder: not starting at a root or drive, and no . or .. parts.
+            if(preg_match('#(^|[\\\\/])\.\.?([\\\\/]|$)#', $file) === 1 || preg_match('#^([\\\\/]|[A-Za-z]:)#', $file) === 1){
+                continue;
+            }
+            $files[(string) $key] = self::joinPath($serverDir, $file);
+        }
+        return $files;
     }
     private static function runJarPathFunction(array &$serverData, string $serverDir):bool{
         if(is_string($serverData['setup']['jarPathFunction'])){
@@ -1098,6 +1273,38 @@ class mcservers{
      * @param string $type The type of minecraft server.
      * @return array|null The list of channels on success or null on failure.
      */
+    /**
+     * The special version (build) a type recommends for a Minecraft version, such as Forge's recommended builds, from the type's
+     * recommendedSpecialVersion in typeInfo.json's getLatest.
+     *
+     * @return string|integer|null The build, or null if the type doesn't say or there is none for that version.
+     */
+    public static function recommendedSpecialVersion(string $type, string $version):string|int|null{
+        $getLatest = self::serverTypeGetLatestInfo($type);
+        if(!is_array($getLatest) || !is_string($getLatest['recommendedSpecialVersion'] ?? null) || trim($version) === ""){
+            return null;
+        }
+        $result = self::saferEval(self::tagServerInfo($getLatest['recommendedSpecialVersion'], ['type' => $type, 'version' => $version], ""));
+        return is_string($result) || is_int($result) ? $result : null;
+    }
+    /**
+     * The versions of a PaperMC project (e.g. velocity) that have builds in a channel or a more stable one, newest first.
+     * Velocity's releases are its recommended builds, and its snapshots have none.
+     */
+    public static function papermcVersionsWithBuilds(string $project, string $channel):?array{
+        $versions = papermc_downloads_api_v3::listVersions($project);
+        if(!is_array($versions)){
+            return null;
+        }
+        $with = [];
+        foreach($versions as $version){
+            $builds = papermc_downloads_api_v3::listBuilds($project, (string) $version, $channel);
+            if(is_array($builds) && $builds !== []){
+                $with[] = $version;
+            }
+        }
+        return $with;
+    }
     public static function listChannels(string $type):?array{
         $getLatest = self::serverTypeGetLatestInfo($type);
         if(!is_array($getLatest)){
@@ -1971,6 +2178,7 @@ class mcservers{
             self::manager_scheduleAutoBackups();
         }
         self::manager_runBackupJobs();
+        self::manager_reapCreateWorkers();
         if(PHP_OS_FAMILY === "Windows" && time() - self::$lastOnlineOnlyCheck >= 600){
             self::$lastOnlineOnlyCheck = time();
             self::manager_onlineOnlyBackups();
@@ -2121,6 +2329,10 @@ class mcservers{
                 "function" => "mcservers::nodeCall",
                 "args" => ["deleteServer", "--0", true]
             ],
+            "deleteServerResult" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["deleteServerResult", "--0"]
+            ],
             "createServer" => [
                 "function" => "mcservers::nodeCall",
                 "args" => ["createServer", "--0", "--1"],
@@ -2162,6 +2374,26 @@ class mcservers{
             "createServerOn" => [
                 "function" => "mcservers::createServerOn",
                 "args" => ["--0", "--1", "--2"]
+            ],
+            "creationStatus" => [
+                "function" => "mcservers::creationStatusOn",
+                "args" => ["--0"]
+            ],
+            "listRetiredServers" => [
+                "function" => "mcservers::listRetiredServers",
+                "args" => []
+            ],
+            "deleteRetiredBackups" => [
+                "function" => "mcservers::deleteRetiredBackups",
+                "args" => ["--0"]
+            ],
+            "freeRetiredId" => [
+                "function" => "mcservers::freeRetiredId",
+                "args" => ["--0"]
+            ],
+            "recommendedSpecialVersion" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["recommendedSpecialVersion", "--0", "--1"]
             ],
             "nodeLocal" => [
                 "function" => "mcservers::nodeLocal",
@@ -2278,10 +2510,17 @@ class mcservers{
             ];
         }
 
-        if(in_array($action, ["start", "backup", "queueBackup", "queueRestart", "queueRestore", "setSettings", "whitelistSet", "proxySaveRoutes", "proxyFix", "proxyServerFix", "proxySetServerIp"], true) && self::moveLockInfo($id) !== null){
+        if(in_array($action, ["start", "backup", "queueBackup", "queueRestart", "queueRestore", "queueUpdate", "setSettings", "whitelistSet", "proxySaveRoutes", "proxyFix", "proxyServerFix", "proxySetServerIp"], true) && self::moveLockInfo($id) !== null){
             return [
                 'success' => false,
                 'error' => "Server " . $id . " is being moved to another PC"
+            ];
+        }
+        // A process installing an update that is still going, even if this server manager was restarted since it was started.
+        if(in_array($action, ["start", "backup", "queueBackup", "queueRestart", "queueRestore", "queueUpdate"], true) && self::updateLockInfo($id) !== null){
+            return [
+                'success' => false,
+                'error' => "Server " . $id . " is being updated"
             ];
         }
 
@@ -2710,6 +2949,7 @@ class mcservers{
             $message = preg_match('/^.{0,200}/su', $message, $match) === 1 ? $match[0] : substr($message, 0, 200);
 
             self::$backupJobs[$id] = self::newBackupJob($name, false, $delay, $message);
+            self::$backupJobs[$id]['warnOnly'] = !(is_array($extra) && is_numeric($extra['delaySeconds'] ?? null));
             $serverStats['newoutput'] .= self::manager_message(1, "Backup " . $name . ($delay > 0 ? " in " . self::durationText($delay) : "") . " queued", $id);
             if($serverStats['state'] === "online" && $delay > 0){
                 self::manager_sendBackupWarnings($id, $delay);
@@ -2759,6 +2999,65 @@ class mcservers{
             $job['beforeName'] = null;
             self::$backupJobs[$id] = $job;
             $serverStats['newoutput'] .= self::manager_message(1, "Restoring backup " . $name . ($delay > 0 ? " in " . self::durationText($delay) : "") . " queued", $id);
+            if($delay > 0){
+                self::manager_sendBackupWarnings($id, $delay);
+            }
+            return [
+                'success' => true
+            ];
+        }
+        elseif($action === "queueUpdate"){
+            // Updates the server to another version: it is stopped first if it is running (warning the players), optionally backed up as it is now
+            // (a backup by hand), updated, and started again if it was running. Types made with an installer (Forge, NeoForge) are installed
+            // by a separate process, as that takes minutes, the others are updated straight away like updateServer().
+            // extra: ['version' => Minecraft version, 'specialVersion' => build, 'backupFirst' => true, 'warnSeconds' => 10]
+            if(isset(self::$backupJobs[$id])){
+                return [
+                    'success' => false,
+                    'error' => "A backup, restart, restore or update of this server is already waiting or in progress"
+                ];
+            }
+            if(!in_array($serverStats['state'], ["stopped", "online"], true)){
+                return [
+                    'success' => false,
+                    'error' => "The server is " . $serverStats['state'] . ", it can be updated when it is stopped or online"
+                ];
+            }
+            $wanted = ['type' => $serverInfo['version']['type']];
+            foreach(['version', 'specialVersion', 'channel'] as $key){
+                if(is_array($extra) && (is_string($extra[$key] ?? null) || is_int($extra[$key] ?? null)) && $extra[$key] !== ""){
+                    $wanted[$key] = $extra[$key];
+                }
+            }
+            $newVersion = self::makeVersionInfo($wanted);
+            if(!is_array($newVersion) || !self::validVersionInfo($newVersion) || !is_array(self::serverTypeInfo($newVersion['type'], $newVersion['version'], $newVersion['specialVersion']))){
+                return [
+                    'success' => false,
+                    'error' => "The version to update to couldn't be found"
+                ];
+            }
+            $typeInfo = self::serverTypeInfo($newVersion['type'], $newVersion['version'], $newVersion['specialVersion']);
+            // A build that isn't one of that version's, when its builds can be listed (they can't be while offline).
+            // Every build of the version: those of the type's least stable channel, which includes the others.
+            $channels = self::listChannels($newVersion['type']);
+            $builds = isset($wanted['specialVersion']) ? self::listSpecialVersions($newVersion['type'], $newVersion['version'], is_array($channels) && $channels !== [] ? (string) end($channels) : null) : null;
+            if(is_array($builds) && $builds !== [] && !in_array((string) $newVersion['specialVersion'], array_map('strval', $builds), true)){
+                return [
+                    'success' => false,
+                    'error' => $newVersion['specialVersion'] . " isn't a build of " . $newVersion['version']
+                ];
+            }
+            $warnSeconds = (is_array($extra) && is_numeric($extra['warnSeconds'] ?? null)) ? min(max((int) $extra['warnSeconds'], 0), 3600) : 10;
+            $delay = $serverStats['state'] === "online" ? $warnSeconds : 0;
+            $label = $newVersion['version'] . ($newVersion['specialVersion'] !== "" ? " (" . $newVersion['specialVersion'] . ")" : "");
+
+            $job = self::newBackupJob($label, false, $delay, "", "update");
+            $job['version'] = ['version' => $newVersion['version'], 'specialVersion' => $newVersion['specialVersion']];
+            $job['installer'] = is_string($typeInfo['setup']['installerFunction'] ?? null);
+            $job['backupFirst'] = !is_array($extra) || ($extra['backupFirst'] ?? true) !== false;
+            $job['beforeName'] = null;
+            self::$backupJobs[$id] = $job;
+            $serverStats['newoutput'] .= self::manager_message(1, "Updating to " . $label . ($delay > 0 ? " in " . self::durationText($delay) : "") . " queued", $id);
             if($delay > 0){
                 self::manager_sendBackupWarnings($id, $delay);
             }
@@ -3048,18 +3347,18 @@ class mcservers{
                 ];
             }
             $job = self::$backupJobs[$id];
-            if($job['phase'] === "stopping" || $job['phase'] === "backup"){
+            if(!in_array($job['phase'], ["waiting", "queued"], true)){
                 return [
                     'success' => false,
-                    'error' => "The backup has already started"
+                    'error' => match($job['kind'] ?? "backup"){"restore" => "The restore", "update" => "The update", "restart" => "The restart", default => "The backup"} . " has already started"
                 ];
             }
 
             unset(self::$backupJobs[$id]);
-            $what = match($job['kind'] ?? "backup"){"restart" => "The restart", "restore" => "Restoring backup " . $job['name'], default => "Backup " . $job['name']};
+            $what = match($job['kind'] ?? "backup"){"restart" => "The restart", "restore" => "Restoring backup " . $job['name'], "update" => "Updating to " . $job['name'], default => "Backup " . $job['name']};
             $serverStats['newoutput'] .= self::manager_message(1, $what . " cancelled", $id);
             if($serverStats['state'] === "online" && $job['firstWarningLeft'] !== null && self::canSay($id)){
-                self::manager_sendCommandToServer($id, "say The " . (($job['kind'] ?? "backup") === "restore" ? "restore" : "backup") . " has been cancelled, the server is not restarting");
+                self::manager_sendCommandToServer($id, "say The " . match($job['kind'] ?? "backup"){"restore" => "restore", "update" => "update", default => "backup"} . " has been cancelled, the server is not restarting");
             }
             return [
                 'success' => true
@@ -3188,9 +3487,21 @@ class mcservers{
      * A new log is recognised by its first line being different, or it being shorter than what was already read,
      * so it is still noticed when the new log has already grown past the old one's length by the time it is next read.
      */
-    private static function manager_readNewLogLines(string $file, bool $missing=false):array{
+    private static function manager_readNewLogLines(string $file, bool $missing=false, bool $skip=false):array{
         static $tracked = [];
 
+        if($skip){
+            // Carries on from the end of the log as it is now, such as one a restore has put back, so its old lines aren't shown again.
+            $fp = @fopen($file, "rb");
+            if($fp){
+                $tracked[$file] = ['pos' => fstat($fp)['size'], 'head' => self::logFileHead($fp)];
+                fclose($fp);
+            }
+            else{
+                unset($tracked[$file]);
+            }
+            return [];
+        }
         if($missing){
             if(!isset($tracked[$file])){
                 $tracked[$file] = ['pos' => 0, 'head' => ''];
@@ -3311,6 +3622,17 @@ class mcservers{
         }
 
         $states = [];
+        // Servers being made in the background (see queueCreate()), so they are listed and their ids aren't given out again.
+        foreach(self::creatingServers() as $creatingId => $creating){
+            $states[$creatingId] = ['state' => "installing", 'creating' => true];
+            if($checkSettings){
+                $states[$creatingId] += [
+                    'name' => (string) ($creating['serverData']['name'] ?? "Server " . $creatingId),
+                    'type' => (string) ($creating['version']['type'] ?? ""),
+                    'version' => (string) ($creating['version']['version'] ?? "")
+                ];
+            }
+        }
         foreach($allServers as $server){
             $states[$server]['state'] = (isset(self::$serverStats[$server]) ? self::$serverStats[$server]['state'] : "stopped");
 
@@ -3346,6 +3668,7 @@ class mcservers{
      * A node is an ordinary mcservers install, it doesn't know it is one.
      */
     private static $nodeStatus = [];
+    private static $forMainPc = false; // Running an action the main PC sent, see nodeLocal()
 
     /**
      * How each communicator action is handled when there are nodes: [the local function, route].
@@ -3368,7 +3691,15 @@ class mcservers{
         'serverInfo' => ['serverInfo', 'id'],
         'serverDir' => ['serverDir', 'id'],
         'deleteServer' => ['deleteServer', 'id'],
+        'deleteServerResult' => ['deleteServerResult', 'id'],
         'createServer' => ['createServer', 'local'],
+        'queueCreate' => ['queueCreate', 'local'],
+        'creationStatus' => ['creationStatus', 'id'],
+        'recommendedSpecialVersion' => ['recommendedSpecialVersion', 'local'],
+        // For deleted servers, see listRetiredServers().
+        'retiredBackupInfo' => ['retiredBackupInfo', 'local'],
+        'deleteAllBackups' => ['deleteAllBackups', 'local'],
+        'forgetServerMemory' => ['forgetServerMemory', 'local'],
         'updateServer' => ['updateServer', 'id'],
         'whatIsTheStartCommand' => ['whatIsTheStartCommand', 'id'],
         'serverPropertiesFileInfo' => ['serverPropertiesFileInfo', 'local'],
@@ -3398,7 +3729,7 @@ class mcservers{
     // Manager actions of proxies, which the main PC coordinates when the proxy and its servers can be on different PCs, see nodeProxy().
     private const NODE_PROXY_ACTIONS = ['proxyRoutes', 'proxySaveRoutes', 'proxyChecks', 'proxyFix'];
     // Actions that can take a long time on a node, such as downloading a server.
-    private const NODE_SLOW_ACTIONS = ['createServer', 'updateServer', 'deleteServer', 'addModrinthContentToServer'];
+    private const NODE_SLOW_ACTIONS = ['createServer', 'updateServer', 'deleteServer', 'deleteServerResult', 'addModrinthContentToServer'];
 
     /**
      * Runs a communicator action here or on the node that has the server. See NODE_ROUTES.
@@ -3464,10 +3795,19 @@ class mcservers{
         if($nodeName === null){
             return self::nodeRunLocal($function, $args);
         }
+        $known = self::nodeServerMap()[$id] ?? [];
+        if($action === "deleteServer" || $action === "deleteServerResult"){
+            // What it was, for the list of deleted servers.
+            $info = self::nodeForward($nodeName, "serverInfo", [$id]);
+            if($info['success'] && is_array($info['result'])){
+                $known = ['name' => $info['result']['name'] ?? "", 'type' => $info['result']['version']['type'] ?? "", 'version' => $info['result']['version']['version'] ?? ""];
+            }
+        }
         $result = self::nodeForward($nodeName, $action, $args);
         if($result['success']){
-            if($action === "deleteServer" && $result['result'] === true){
+            if(($action === "deleteServer" && $result['result'] === true) || ($action === "deleteServerResult" && ($result['result']['success'] ?? false) === true)){
                 self::nodeForgetServer($id);
+                self::retireId($id, $known, $nodeName);
             }
             return $result['result'];
         }
@@ -3484,7 +3824,13 @@ class mcservers{
             mklog(2, "The main PC asked for an unknown action: " . $action);
             return false;
         }
-        return self::nodeRunLocal($route[0], array_values($args));
+        self::$forMainPc = true;
+        try{
+            return self::nodeRunLocal($route[0], array_values($args));
+        }
+        finally{
+            self::$forMainPc = false;
+        }
     }
     private static function nodeRunLocal(string $function, array $args):mixed{
         if($function === "manager_run"){
@@ -4041,7 +4387,7 @@ class mcservers{
         }
         // Every PC's servers are checked first, so the map knows every id in use.
         $states = self::nodes() === [] ? null : self::nodeMerge("getManagerStates", "manager_getServerStates", [false]);
-        $used = array_merge(array_map('strval', self::allServers() ?: []), array_keys(self::nodeServerMap()), is_array($states) ? array_map('strval', array_keys($states)) : []);
+        $used = array_merge(array_map('strval', self::allServers() ?: []), array_map('strval', array_keys(self::creatingServers())), array_map('strval', array_keys(self::retiredIds())), array_keys(self::nodeServerMap()), is_array($states) ? array_map('strval', array_keys($states)) : []);
         $id = null;
         for($number = 1; $number <= 999; $number++){
             $candidate = str_pad((string) $number, 3, "0", STR_PAD_LEFT);
@@ -4055,18 +4401,234 @@ class mcservers{
             return false;
         }
 
+        // Types made with an installer (Forge, NeoForge) take minutes, so they are made in the background, see queueCreate().
+        $full = self::makeVersionInfo($version);
+        $typeInfo = is_array($full) ? self::serverTypeInfo($full['type'], $full['version'], $full['specialVersion']) : null;
+        $background = is_array($typeInfo) && is_string($typeInfo['setup']['installerFunction'] ?? null);
+        if(is_array($full)){
+            $version = $full;
+        }
+
         if($nodeName === ""){
+            if($background){
+                $queued = self::queueCreate($version, $serverData, $id);
+                if(!$queued['success']){
+                    mklog(2, "Failed to start making server " . $id . ": " . $queued['error']);
+                    return false;
+                }
+                return $id;
+            }
             return self::createServer($version, $serverData, $id);
         }
-        $result = self::nodeForward($nodeName, "createServer", [$version, $serverData, $id]);
-        if(!$result['success'] || !is_string($result['result'])){
-            mklog(2, "Failed to create the server on " . $nodeName . ($result['error'] !== "" ? ": " . $result['error'] : ""));
+        $result = self::nodeForward($nodeName, $background ? "queueCreate" : "createServer", [$version, $serverData, $id]);
+        $made = $background ? (is_array($result['result']) && ($result['result']['success'] ?? false) === true ? $id : null) : $result['result'];
+        if(!$result['success'] || !is_string($made)){
+            $error = $background && is_array($result['result']) ? (string) ($result['result']['error'] ?? "") : $result['error'];
+            mklog(2, "Failed to create the server on " . $nodeName . ($error !== "" ? ": " . $error : ""));
             return false;
         }
         $map = self::nodeServerMap();
-        $map[$result['result']] = ['node' => $nodeName];
+        $map[$made] = ['node' => $nodeName];
         self::nodeSaveServerMap($map);
-        return $result['result'];
+        return $made;
+    }
+    /**
+     * Makes a server in the background, for types made with an installer: a separate PHP-CLI process (createWorker()) runs
+     * createServer(), so the server manager and communicator carry on while the installer runs. Until it has finished the server is
+     * listed by getManagerStates with the state "installing", and creationStatus() says how it is going.
+     * @internal Use createServerOn(), which picks an id no PC uses.
+     *
+     * @return array ['success' => bool, 'error' => why it couldn't be started].
+     */
+    public static function queueCreate(array $version, array $serverData, string $id):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error];
+        if(preg_match('/^\d{3}$/', $id) !== 1 || $id === "000"){
+            return $fail("Invalid server id " . $id);
+        }
+        $serversPath = self::serverDir();
+        if(!is_string($serversPath)){
+            return $fail("The servers folder couldn't be found");
+        }
+        if(file_exists(self::joinPath($serversPath, $id)) || self::creationInfo($id) !== null){
+            return $fail("Server " . $id . " already exists on this PC");
+        }
+        $version = self::makeVersionInfo($version);
+        if(!is_array($version) || !self::validVersionInfo($version) || !is_array(self::serverTypeInfo($version['type'], $version['version'], $version['specialVersion']))){
+            return $fail("The version couldn't be found");
+        }
+
+        $stateFile = self::creationStateFile($id);
+        $log = $stateFile === "" ? "" : substr($stateFile, 0, -strlen(".json")) . ".log";
+        if($stateFile === ""){
+            return $fail("The folder for servers being made couldn't be made");
+        }
+        $state = [
+            'status' => "running",
+            'startedAt' => time(),
+            'version' => $version,
+            'serverData' => $serverData
+        ];
+        if(!self::writeFileSafely($stateFile, (string) json_encode($state))){
+            return $fail($stateFile . " couldn't be written");
+        }
+        $process = @proc_open(
+            [PHP_BINARY, "cli.php", "command", "timetest mcservers::createWorker('" . $id . "');", "no-loop", "true"],
+            [0 => ['file', self::nullDevice(), 'r'], 1 => ['file', $log, 'w'], 2 => ['redirect', 1]],
+            $pipes,
+            getcwd()
+        );
+        if(!is_resource($process)){
+            @unlink($stateFile);
+            return $fail("The process that makes the server couldn't be started");
+        }
+        // Closed by the server manager once it has finished, see manager_reapCreateWorkers().
+        self::$createWorkers[$id] = $process;
+        mklog(1, "Making server " . $id . " (" . $version['type'] . " " . $version['version'] . ") in the background");
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * Makes a server for queueCreate(), in a process of its own.
+     * @internal
+     */
+    public static function createWorker(string $id):void{
+        $stateFile = preg_match('/^\d{3}$/', $id) === 1 ? self::creationStateFile($id) : "";
+        $state = $stateFile !== "" ? json_decode((string) @file_get_contents($stateFile), true) : null;
+        if(!is_array($state) || ($state['status'] ?? null) !== "running" || !is_array($state['version'] ?? null)){
+            mklog(2, "There is no server " . $id . " to make");
+            return;
+        }
+        $made = self::createServer($state['version'], is_array($state['serverData'] ?? null) ? $state['serverData'] : [], $id);
+        $state['status'] = "done";
+        $state['finishedAt'] = time();
+        $state['success'] = $made === $id;
+        $state['error'] = $made === $id ? "" : (self::$lastCreateError !== "" ? self::$lastCreateError : "The server couldn't be made");
+        // A server that was made but whose last steps failed (e.g. setting its ports) is still there.
+        $state['exists'] = self::validateId($id, false);
+        if(!self::writeFileSafely($stateFile, (string) json_encode($state))){
+            mklog(3, "Failed to save how making server " . $id . " went to " . $stateFile);
+        }
+    }
+    /**
+     * How making a server is going.
+     *
+     * @return array ['status' => creating, done (the server is there), failed or unknown (no server with that id is being or was
+     * made), 'error', 'type', 'version', 'specialVersion', 'name', 'startedAt', 'finishedAt'].
+     */
+    public static function creationStatus(string $id):array{
+        $state = preg_match('/^\d{3}$/', $id) === 1 ? self::creationInfo($id, true) : null;
+        $status = [
+            'status' => "unknown",
+            'error' => "",
+            'type' => (string) ($state['version']['type'] ?? ""),
+            'version' => (string) ($state['version']['version'] ?? ""),
+            'specialVersion' => (string) ($state['version']['specialVersion'] ?? ""),
+            'name' => (string) ($state['serverData']['name'] ?? ""),
+            'startedAt' => $state['startedAt'] ?? null,
+            'finishedAt' => $state['finishedAt'] ?? null
+        ];
+        if($state !== null && $state['status'] === "running"){
+            $status['status'] = "creating";
+        }
+        elseif(preg_match('/^\d{3}$/', $id) === 1 && self::validateId($id, false)){
+            // Made, possibly since an earlier try with the same id failed.
+            $status['status'] = "done";
+            $status['error'] = $state !== null && !$state['success'] && ($state['exists'] ?? false) ? (string) ($state['error'] ?? "") : "";
+        }
+        elseif($state !== null && !$state['success']){
+            $status['status'] = "failed";
+            $status['error'] = (string) ($state['error'] ?? "");
+        }
+        return $status;
+    }
+    /**
+     * creationStatus() of a server on any PC. A server a node failed to make is forgotten, so its id can be used again.
+     * @internal Called by communicator_server for the creationStatus action.
+     */
+    public static function creationStatusOn(string $id):array{
+        $result = self::nodeCall("creationStatus", $id);
+        if(!is_array($result)){
+            return ['status' => "unknown", 'error' => "The PC the server is being made on couldn't be reached"];
+        }
+        if($result['status'] === "failed" && isset(self::nodeServerMap()[$id]) && self::serverNode($id) !== null){
+            self::nodeForgetServer($id);
+        }
+        return $result;
+    }
+    /**
+     * A server being made in the background, or made in the last day, from its file in the servers' creating folder.
+     * One that has been going for longer than an installer can take is taken to have stopped along the way.
+     *
+     * @param boolean $finished Also return one that has finished.
+     */
+    private static function creationInfo(string $id, bool $finished=false):?array{
+        $file = self::creationStateFile($id, false);
+        if($file === "" || !is_file($file)){
+            return null;
+        }
+        $state = json_decode((string) @file_get_contents($file), true);
+        if(!is_array($state) || !in_array($state['status'] ?? null, ["running", "done"], true)){
+            return null;
+        }
+        if($state['status'] === "running" && time() - (int) ($state['startedAt'] ?? 0) > self::UPDATE_TIMEOUT_SECONDS){
+            $state['status'] = "done";
+            $state['success'] = false;
+            $state['error'] = "Making the server stopped without finishing";
+        }
+        if($state['status'] === "done" && (!$finished || time() - (int) ($state['finishedAt'] ?? $state['startedAt'] ?? 0) > 86400)){
+            return null;
+        }
+        return $state;
+    }
+    /**
+     * The servers this PC is making in the background, see queueCreate().
+     *
+     * @return array id => the file's contents.
+     */
+    private static function creatingServers():array{
+        $file = self::creationStateFile("000", false);
+        if($file === ""){
+            return [];
+        }
+        $creating = [];
+        foreach(glob(dirname($file) . DIRECTORY_SEPARATOR . "[0-9][0-9][0-9].json") ?: [] as $path){
+            $id = basename($path, ".json");
+            $state = self::creationInfo($id);
+            if($state !== null && $state['status'] === "running"){
+                $creating[$id] = $state;
+            }
+        }
+        return $creating;
+    }
+    /**
+     * The file saying what a server being made in the background is, and how it went, in the servers' creating folder.
+     *
+     * @param boolean $make Make the creating folder if it isn't there.
+     * @return string The path, or "" if the folder couldn't be found or made.
+     */
+    private static function creationStateFile(string $id, bool $make=true):string{
+        $dir = self::serverDir();
+        if(!is_string($dir)){
+            return "";
+        }
+        $dir = self::joinPath($dir, "creating");
+        if($make && !self::ensureDir($dir)){
+            return "";
+        }
+        return self::joinPath($dir, $id . ".json");
+    }
+    /**
+     * Closes the processes making servers that have finished.
+     */
+    private static function manager_reapCreateWorkers():void{
+        foreach(self::$createWorkers as $id => $process){
+            $status = is_resource($process) ? proc_get_status($process) : ['running' => false];
+            if(!$status['running']){
+                if(is_resource($process)){
+                    proc_close($process);
+                }
+                unset(self::$createWorkers[$id]);
+            }
+        }
     }
 
     /**
@@ -4275,6 +4837,7 @@ class mcservers{
      * Proxies that use it, or that it is, are given its new address once it has moved.
      */
     private const MOVE_LOCK_FILE = "mcservers-moving.json";
+    private const UPDATE_TIMEOUT_SECONDS = 3600;
     // Each request has a cost of its own (on Windows around 12 ms between two PCs), so pieces are 8 MB, which a request takes several of when
     // they are small files. communicator before 1.10.1 copies what is left of a message for every 8 KB it sends, which gets slow for messages
     // of several MB, and mcservers before 1.37.0 takes pieces of up to 1 MB, so with either on the other PC pieces are 1 MB.
@@ -4794,7 +5357,10 @@ class mcservers{
             return ['success' => false, 'error' => "Server " . $id . " is " . $state . ", it can only be moved while it is stopped"];
         }
         if(isset(self::$backupJobs[$id])){
-            return ['success' => false, 'error' => "Server " . $id . " has a backup waiting, it can be moved once that is done"];
+            return ['success' => false, 'error' => "Server " . $id . " has a backup, restore or update waiting, it can be moved once that is done"];
+        }
+        if(self::updateLockInfo($id) !== null){
+            return ['success' => false, 'error' => "Server " . $id . " is being updated, it can be moved once that is done"];
         }
         if(network::ping("127.0.0.1", self::serverPort($id), 0.2)){
             return ['success' => false, 'error' => "Something is answering on server " . $id . "'s port " . self::serverPort($id) . ", is it still running?"];
@@ -6884,7 +7450,7 @@ class mcservers{
             "skipIfUnused" => true,
             "warnPlayersMinutes" => 5,
             "onlineOnly" => false,           // In a OneDrive folder: make every backup but the newest online-only, see manager_onlineOnlyBackups()
-            "onlineOnlyAfterHours" => 24     // once it is this old, giving OneDrive time to upload it
+            "onlineOnlyAfterHours" => 12     // once it is this old, giving OneDrive time to upload it
         ];
     }
     /**
@@ -7401,6 +7967,18 @@ class mcservers{
                 self::setAutoBackupState($id, "lastSlot", $slot);
             }
         }
+        // An automatic backup that hasn't started yet is cancelled when automatic backups are turned off.
+        $job = self::$backupJobs[$id] ?? null;
+        if(($new['enabled'] ?? true) === false && is_array($job) && $job['auto'] && in_array($job['phase'], ["waiting", "queued"], true)){
+            $bypass = self::$bypassCommunicatorRunRequrement;
+            self::$bypassCommunicatorRunRequrement = true;
+            try{
+                self::manager_run($id, "cancelBackup");
+            }
+            finally{
+                self::$bypassCommunicatorRunRequrement = $bypass;
+            }
+        }
         return ['success' => true, 'error' => ""];
     }
     /**
@@ -7466,10 +8044,33 @@ class mcservers{
         if(is_string($latest[$id] ?? null)){
             $state['latest'] = $latest[$id];
         }
-        if($state !== [] && self::ensureDir($folder)){
-            self::writeFileSafely($file, (string) json_encode($state, JSON_PRETTY_PRINT));
+        if($state !== [] && self::ensureDir($folder) && self::writeFileSafely($file, (string) json_encode($state, JSON_PRETTY_PRINT))){
+            // Moved, so a later server with this id doesn't get this one's backup times if backupState.json is deleted.
+            self::forgetLegacyBackupState($id, dirname($folder));
         }
         return $state;
+    }
+    /**
+     * Takes a server out of the backups folder's autoBackups.json and latestBackups.json of mcservers before 1.36.0, deleting them once empty.
+     */
+    private static function forgetLegacyBackupState(string $id, string $backupsRoot):void{
+        foreach(["autoBackups.json", "latestBackups.json"] as $name){
+            $path = self::joinPath($backupsRoot, $name);
+            if(!is_file($path)){
+                continue;
+            }
+            $old = json_decode((string) @file_get_contents($path), true);
+            if(!is_array($old) || !array_key_exists($id, $old)){
+                continue;
+            }
+            unset($old[$id]);
+            if($old === []){
+                @unlink($path);
+            }
+            elseif(!self::writeFileSafely($path, (string) json_encode($old, JSON_PRETTY_PRINT))){
+                mklog(2, "Failed to take server " . $id . " out of " . $path);
+            }
+        }
     }
     private static function setAutoBackupState(string $id, string $key, mixed $value):void{
         $folder = self::backupsFolder($id);
@@ -7557,17 +8158,18 @@ class mcservers{
      */
     private static function newBackupJob(string $name, bool $auto, int $delaySeconds, string $message="", string $kind="backup"):array{
         return [
-            'kind' => $kind,         // backup, restart (stop and start again, without a backup) or restore (see the queueRestore action)
+            'kind' => $kind,         // backup, restart (stop and start again, without a backup), restore (see the queueRestore action) or update (see the queueUpdate action)
             'name' => $name,
             'auto' => $auto,
             'message' => $message,
             'startAt' => time() + max(0, $delaySeconds),
-            'phase' => "waiting",    // waiting (until startAt), queued (for another server's backup), stopping, backup, and for restores restoring (extracting) and cleaning (deleting the old files)
+            'phase' => "waiting",    // waiting (until startAt), queued (for another server's backup), stopping, backup, for restores restoring (extracting) and cleaning (deleting the old files), and for updates updating
             'phaseSince' => time(),
             'firstWarningLeft' => null,
             'warnedAt' => [],
             'waitNoted' => false,
-            'restartAfter' => false
+            'restartAfter' => false,
+            'warnOnly' => true       // The wait is to warn players, so a server stopped meanwhile goes ahead straight away. False for queueBackup's delaySeconds.
         ];
     }
     /**
@@ -7575,7 +8177,8 @@ class mcservers{
      */
     private static function busyBackupJob():?string{
         foreach(self::$backupJobs as $id => $job){
-            if(in_array($job['kind'] ?? "backup", ["backup", "restore"], true) && in_array($job['phase'], ["stopping", "backup", "restoring", "cleaning"], true)){
+            $backsUp = in_array($job['kind'] ?? "backup", ["backup", "restore"], true) || (($job['kind'] ?? "") === "update" && $job['backupFirst']);
+            if($backsUp && in_array($job['phase'], ["stopping", "backup", "restoring", "cleaning"], true)){
                 return (string) $id;
             }
         }
@@ -7625,6 +8228,10 @@ class mcservers{
 
         if($job['phase'] === "waiting"){
             $left = $job['startAt'] - time();
+            // The wait was to warn players, and the server has been stopped since, so there is nobody to warn.
+            if($left > 0 && ($job['warnOnly'] ?? false) && $state === "stopped" && ($job['kind'] ?? "backup") !== "restart"){
+                $left = 0;
+            }
             if($left > 0){
                 if($state === "online"){
                     self::manager_sendBackupWarnings($id, $left);
@@ -7636,7 +8243,9 @@ class mcservers{
         }
 
         if($job['phase'] === "queued"){
-            $busy = ($job['kind'] ?? "backup") !== "restart" ? self::busyBackupJob() : null;
+            // Only one server is stopped and backed up at a time. Restarts, and updates without a backup, don't wait for that.
+            $waits = !in_array($job['kind'] ?? "backup", ["restart", "update"], true) || (($job['kind'] ?? "") === "update" && $job['backupFirst']);
+            $busy = $waits ? self::busyBackupJob() : null;
             if($busy !== null && $busy !== $id){
                 if(!$job['waitNoted']){
                     $job['waitNoted'] = true;
@@ -7696,9 +8305,49 @@ class mcservers{
                 self::manager_note($id, 1, "Backed up as " . $job['beforeName'] . " before restoring");
                 self::manager_startRestoreExtract($id);
             }
+            elseif(($job['kind'] ?? "backup") === "update"){
+                if($exit !== 0){
+                    self::manager_finishBackupJob($id, false, "The backup before updating failed (" . var_export($exit, true) . "), the server wasn't updated");
+                    return;
+                }
+                self::manager_note($id, 1, "Backed up as " . $job['beforeName'] . " before updating");
+                self::manager_startUpdate($id);
+            }
             else{
                 self::manager_finishBackupJob($id, $exit === 0, $exit === 0 ? "" : "The backup process failed (" . var_export($exit, true) . ")");
             }
+            return;
+        }
+
+        if($job['phase'] === "updating"){
+            $status = is_resource($job['updateProc'] ?? null) ? proc_get_status($job['updateProc']) : ['running' => false];
+            if($status['running']){
+                if(time() - $job['phaseSince'] > self::UPDATE_TIMEOUT_SECONDS){
+                    $pid = is_int($status['pid'] ?? null) ? $status['pid'] : null;
+                    if(!($pid !== null && sysenv::killProcess($pid, true))){
+                        proc_terminate($job['updateProc']);
+                    }
+                    self::writeFileSafely(self::updateStateFile($id), (string) json_encode(['status' => "done", 'startedAt' => $job['phaseSince'], 'result' => null]));
+                    self::manager_finishBackupJob($id, false, "Installing the update took over " . self::durationText(self::UPDATE_TIMEOUT_SECONDS) . " so it was stopped, see " . self::updateLogFile($id) . " and installer.log in the server's folder. If the server doesn't start, restore the backup made before updating");
+                }
+                return;
+            }
+            if(is_resource($job['updateProc'] ?? null)){
+                proc_close($job['updateProc']);
+            }
+            $job['updateProc'] = null;
+            $state = json_decode((string) @file_get_contents(self::updateStateFile($id)), true);
+            $result = is_array($state) && ($state['status'] ?? null) === "done" && is_array($state['result'] ?? null) ? $state['result'] : null;
+            if($result === null){
+                self::manager_finishBackupJob($id, false, "The update process stopped without saying how it went, see " . self::updateLogFile($id));
+                return;
+            }
+            // Installer errors say which log to look at, others are explained in the update process's own output.
+            $error = (string) $result['error'];
+            if(!$result['success'] && !str_contains($error, " see ")){
+                $error .= ". What the update process did is in " . self::updateLogFile($id);
+            }
+            self::manager_finishBackupJob($id, (bool) $result['success'], $error, is_array($result['warnings'] ?? null) ? $result['warnings'] : []);
             return;
         }
 
@@ -7733,6 +8382,104 @@ class mcservers{
             [$success, $error, $warnings] = $job['result'];
             self::manager_finishBackupJob($id, $success, $error, $warnings);
         }
+    }
+    /**
+     * Updates a stopped server for its update job: types made with an installer in a separate process (see updateWorker()), others straight away.
+     */
+    private static function manager_startUpdate(string $id):void{
+        $job = &self::$backupJobs[$id];
+        if(!$job['installer']){
+            $result = self::updateServerResult($id, $job['version']);
+            self::manager_finishBackupJob($id, $result['success'], $result['success'] ? "" : $result['error'], $result['warnings']);
+            return;
+        }
+
+        $stateFile = self::updateStateFile($id);
+        $log = self::updateLogFile($id);
+        if($stateFile === "" || $log === ""){
+            self::manager_finishBackupJob($id, false, "The folder for updates couldn't be made, the server wasn't updated");
+            return;
+        }
+        if(!self::writeFileSafely($stateFile, (string) json_encode(['status' => "running", 'startedAt' => time(), 'version' => $job['version']]))){
+            self::manager_finishBackupJob($id, false, $stateFile . " couldn't be written, the server wasn't updated");
+            return;
+        }
+        $job['updateProc'] = @proc_open(
+            [PHP_BINARY, "cli.php", "command", "timetest mcservers::updateWorker('" . $id . "');", "no-loop", "true"],
+            [0 => ['file', self::nullDevice(), 'r'], 1 => ['file', $log, 'w'], 2 => ['redirect', 1]],
+            $pipes,
+            getcwd()
+        );
+        if(!is_resource($job['updateProc'])){
+            @unlink($stateFile);
+            self::manager_finishBackupJob($id, false, "Failed to start the process that installs the update, the server wasn't updated");
+            return;
+        }
+        $job['phase'] = "updating";
+        $job['phaseSince'] = time();
+        self::$serverStats[$id]['state'] = "updating";
+        self::manager_note($id, 1, "Installing " . $job['name'] . ", this can take a few minutes");
+    }
+    /**
+     * Installs an update, in a process of its own started by the server manager (see the queueUpdate action), so the manager and
+     * communicator carry on while an installer runs. What to install, and how it went, is in the server's file in the updating folder.
+     * @internal
+     */
+    public static function updateWorker(string $id):void{
+        $stateFile = self::validateId($id, false) ? self::updateStateFile($id) : "";
+        $state = $stateFile !== "" ? json_decode((string) @file_get_contents($stateFile), true) : null;
+        if(!is_array($state) || ($state['status'] ?? null) !== "running" || !is_array($state['version'] ?? null)){
+            mklog(2, "There is no update of server " . $id . " to install");
+            return;
+        }
+        mklog(1, "Updating server " . $id . " to " . json_encode($state['version']));
+        $result = self::updateServerResult($id, $state['version']);
+        mklog($result['success'] ? 1 : 2, $result['success'] ? "Updated server " . $id : "Failed to update server " . $id . ": " . $result['error']);
+        $state['status'] = "done";
+        $state['finishedAt'] = time();
+        $state['result'] = $result;
+        if(!self::writeFileSafely($stateFile, (string) json_encode($state))){
+            mklog(3, "Failed to save how updating server " . $id . " went to " . $stateFile);
+        }
+    }
+    /**
+     * The update a process is installing for a server, or null if none is. An update that has been running for longer than an update
+     * can take is taken to have been stopped along the way.
+     */
+    private static function updateLockInfo(string $id):?array{
+        $file = self::updateStateFile($id, false);
+        if($file === "" || !is_file($file)){
+            return null;
+        }
+        $state = json_decode((string) @file_get_contents($file), true);
+        if(!is_array($state) || ($state['status'] ?? null) !== "running" || time() - (int) ($state['startedAt'] ?? 0) > self::UPDATE_TIMEOUT_SECONDS){
+            return null;
+        }
+        return $state;
+    }
+    /**
+     * The file saying which update a server's update process is installing and how it went, in the servers' updating folder.
+     *
+     * @param boolean $make Make the updating folder if it isn't there.
+     * @return string The path, or "" if the folder couldn't be found or made.
+     */
+    private static function updateStateFile(string $id, bool $make=true):string{
+        $dir = self::serverDir();
+        if(!is_string($dir)){
+            return "";
+        }
+        $dir = self::joinPath($dir, "updating");
+        if($make && !self::ensureDir($dir)){
+            return "";
+        }
+        return self::joinPath($dir, $id . ".json");
+    }
+    /**
+     * The update process's output, next to its state file.
+     */
+    private static function updateLogFile(string $id):string{
+        $file = self::updateStateFile($id);
+        return $file === "" ? "" : substr($file, 0, -strlen(".json")) . ".log";
     }
     /**
      * A restore's folders: [where the backup is extracted to, where the replaced files are moved to], next to the servers in a restoring folder.
@@ -7836,6 +8583,7 @@ class mcservers{
             return;
         }
         unset(self::$serverPropertiesCache[$id]);
+        self::manager_readNewLogLines(self::joinPath($serverDir, "logs", "latest.log"), false, true);
         self::manager_note($id, 1, "Restored backup " . $job['name']);
 
         $warnings = [];
@@ -7901,13 +8649,20 @@ class mcservers{
         return match($job['kind'] ?? "backup"){
             "restart" => "The server is restarting in ",
             "restore" => "The server is restarting to restore a backup in ",
+            "update" => "The server is restarting to update in ",
             default => "The server is restarting for a backup in "
         };
     }
     private static function manager_startBackupJobBackup(string $id):void{
-        if((self::$backupJobs[$id]['kind'] ?? "backup") === "restore"){
+        $kind = self::$backupJobs[$id]['kind'] ?? "backup";
+        if($kind === "restore" || $kind === "update"){
             if(!self::$backupJobs[$id]['backupFirst']){
-                self::manager_startRestoreExtract($id);
+                if($kind === "restore"){
+                    self::manager_startRestoreExtract($id);
+                }
+                else{
+                    self::manager_startUpdate($id);
+                }
                 return;
             }
             // A backup by hand of the server as it is now, just in case.
@@ -7915,7 +8670,9 @@ class mcservers{
             self::$backupJobs[$id]['beforeName'] = $before;
             $result = self::manager_run($id, "backup", $before);
             if(empty($result['success'])){
-                self::manager_finishBackupJob($id, false, "Failed to back up the server before restoring, nothing was restored: " . ($result['error'] ?? "unknown error"));
+                self::manager_finishBackupJob($id, false, $kind === "restore"
+                    ? "Failed to back up the server before restoring, nothing was restored: " . ($result['error'] ?? "unknown error")
+                    : "Failed to back up the server before updating, it wasn't updated: " . ($result['error'] ?? "unknown error"));
                 return;
             }
             self::$backupJobs[$id]['phase'] = "backup";
@@ -7933,8 +8690,11 @@ class mcservers{
     private static function manager_finishBackupJob(string $id, bool $success, string $error, array $warnings=[]):void{
         $job = self::$backupJobs[$id];
         unset(self::$backupJobs[$id]);
-        if(($job['kind'] ?? "backup") === "restore" && (self::$serverStats[$id]['state'] ?? "") === "restoring"){
+        if((($job['kind'] ?? "backup") === "restore" && (self::$serverStats[$id]['state'] ?? "") === "restoring") || (($job['kind'] ?? "backup") === "update" && (self::$serverStats[$id]['state'] ?? "") === "updating")){
             self::$serverStats[$id]['state'] = "stopped";
+        }
+        if(is_resource($job['updateProc'] ?? null)){
+            proc_close($job['updateProc']);
         }
 
         self::$backupResults[$id] = [
@@ -7958,6 +8718,17 @@ class mcservers{
             }
             else{
                 self::manager_note($id, 3, "Restoring backup " . $job['name'] . " failed: " . $error);
+            }
+        }
+        elseif(($job['kind'] ?? "backup") === "update"){
+            if($success){
+                self::manager_note($id, 1, "Updated to " . $job['name']);
+                foreach($warnings as $warning){
+                    self::manager_note($id, 2, $warning);
+                }
+            }
+            else{
+                self::manager_note($id, 3, "Updating to " . $job['name'] . " failed: " . $error);
             }
         }
         elseif($success){
@@ -8218,8 +8989,9 @@ class mcservers{
      * @return boolean Indicates success.
      */
     public static function deleteServer(string $id, bool $silent=false):bool{
+        self::$lastDeleteError = "";
         if(!self::validateId($id,false)){
-            return false;
+            return self::deleteFailed("Server " . $id . " doesn't exist");
         }
         
         $go = $silent;
@@ -8231,6 +9003,9 @@ class mcservers{
         if(!$go){
             return false;
         }
+        if(self::updateLockInfo($id) !== null){
+            return self::deleteFailed("Unable to delete server " . $id . " as it is being updated");
+        }
 
         $status = self::serverStatus($id);
         if(!is_string($status)){
@@ -8239,20 +9014,17 @@ class mcservers{
         else{
             if($status !== "stopped"){
                 if($status !== "online"){
-                    mklog(2, "Unable to delete server as it is doing things");
-                    return false;
+                    return self::deleteFailed("Unable to delete server as it is doing things");
                 }
 
                 if(!self::stop($id)){
-                    mklog(2, "Failed to send stop command to server");
-                    return false;
+                    return self::deleteFailed("Failed to send stop command to server");
                 }
 
                 $start = time();
                 while(self::serverStatus($id) !== "stopped"){
                     if(time() - $start > 20){
-                        mklog(2, "The server did not stop in time");
-                        return false;
+                        return self::deleteFailed("The server did not stop in time");
                     }
 
                     sleep(2);
@@ -8264,21 +9036,238 @@ class mcservers{
 
         $serversDir = self::serverDir();
         if(!is_string($serversDir)){
-            mklog(2, 'Failed to read serversDir setting');
-            return false;
+            return self::deleteFailed('Failed to read serversDir setting');
         }
 
         if(!self::ensureDir(self::joinPath($serversDir, "deleted"))){
-            mklog(2, 'Failed to make deleted folder');
-            return false;
+            return self::deleteFailed('Failed to make deleted folder');
         }
 
-        if(!rename(self::joinPath($serversDir, $id), self::joinPath($serversDir, "deleted", $id . "-" . time()))){
-            mklog(2, 'Failed to move server ' . $id . ' to deleted folder');
-            return false;
+        $info = self::serverInfo($id);
+        // Something that has a file in the folder open stops it being moved on Windows, such as a virus scanner looking at new files,
+        // so it is tried for a few seconds.
+        $moved = false;
+        for($try = 0; $try < 10 && !$moved; $try++){
+            if($try > 0){
+                sleep(1);
+            }
+            $moved = @rename(self::joinPath($serversDir, $id), self::joinPath($serversDir, "deleted", $id . "-" . time()));
+        }
+        if(!$moved){
+            $why = (string) (error_get_last()['message'] ?? "");
+            return self::deleteFailed("Server " . $id . "'s folder couldn't be moved to the deleted folder" . (str_contains($why, "denied") || str_contains($why, "code: 5") || str_contains($why, "code: 32")
+                ? ", something has a file or folder in it open. Close any File Explorer, terminal or editor windows that are in it, check in Task Manager that no java.exe of the server is still running, and try again"
+                : ($why !== "" ? ": " . preg_replace('/^rename\(.*?\): /', '', $why) : "")));
+        }
+
+        self::forgetServerMemory($id);
+        // The id isn't given to a new server until it is freed, see listRetiredServers(). The main PC keeps the list for every PC.
+        if(!self::$forMainPc){
+            self::retireId($id, is_array($info) ? ['name' => $info['name'] ?? "", 'type' => $info['version']['type'] ?? "", 'version' => $info['version']['version'] ?? ""] : [], "");
         }
 
         return true;
+    }
+    private static $lastDeleteError = "";
+    private static function deleteFailed(string $error):bool{
+        self::$lastDeleteError = $error;
+        mklog(2, $error);
+        return false;
+    }
+    /**
+     * Deletes a server without asking, like deleteServer(), saying why if it couldn't.
+     *
+     * @return array ['success' => bool, 'error'].
+     */
+    public static function deleteServerResult(string $id):array{
+        $deleted = self::deleteServer($id, true);
+        return ['success' => $deleted, 'error' => $deleted ? "" : (self::$lastDeleteError !== "" ? self::$lastDeleteError : "The server couldn't be deleted")];
+    }
+    /**
+     * Forgets what this PC's server manager knows about a server that has gone (its console, its last backup and update results...)
+     * and its files in the updating and creating folders, so a new server given its id starts afresh.
+     * @internal
+     */
+    public static function forgetServerMemory(string $id):bool{
+        if(preg_match('/^\d{3}$/', $id) !== 1 || self::validateId($id, false)){
+            return false;
+        }
+        unset(self::$localServerStats[$id], self::$serverStats[$id], self::$serverPropertiesCache[$id], self::$consoleBuffers[$id], self::$backupJobs[$id], self::$backupResults[$id], self::$pendingWhitelistSettings[$id], self::$invalidBackupTimeWarned[$id]);
+        $updating = self::updateStateFile($id, false);
+        $creating = self::creationStateFile($id, false);
+        foreach([$updating, $creating] as $stateFile){
+            if($stateFile === ""){
+                continue;
+            }
+            $base = substr($stateFile, 0, -strlen(".json"));
+            foreach([$stateFile, $base . ".log", $base . "-installer.log"] as $file){
+                if(is_file($file)){
+                    @unlink($file);
+                }
+            }
+        }
+        return true;
+    }
+    /**
+     * Ids of deleted servers, which aren't given to new servers until they are freed: id => ['name', 'type', 'version', 'node' ("" for
+     * this PC), 'deletedAt']. Servers deleted before mcservers 1.39.0 are added from the deleted folder the first time.
+     */
+    private static function retiredIds():array{
+        $retired = settings::read('retiredIds');
+        if(!is_array($retired)){
+            $retired = [];
+            $serversDir = self::serverDir();
+            foreach(is_string($serversDir) ? (glob(self::joinPath($serversDir, "deleted") . DIRECTORY_SEPARATOR . "[0-9][0-9][0-9]-*", GLOB_ONLYDIR) ?: []) : [] as $folder){
+                $id = substr(basename($folder), 0, 3);
+                if(!self::validateId($id, false) && !isset($retired[$id]) && !isset(self::nodeServerMap()[$id])){
+                    $info = json_decode((string) @file_get_contents(self::joinPath($folder, "mcserversInfo.json")), true);
+                    $retired[$id] = ['name' => (string) ($info['name'] ?? ""), 'type' => (string) ($info['version']['type'] ?? ""), 'version' => (string) ($info['version']['version'] ?? ""), 'node' => "", 'deletedAt' => (int) @filemtime($folder)];
+                }
+            }
+            settings::set('retiredIds', $retired, true);
+        }
+        return $retired;
+    }
+    private static function retireId(string $id, array $info, string $nodeName):void{
+        $retired = self::retiredIds();
+        $retired[$id] = [
+            'name' => (string) ($info['name'] ?? ""),
+            'type' => (string) ($info['type'] ?? ""),
+            'version' => (string) ($info['version'] ?? ""),
+            'node' => $nodeName,
+            'deletedAt' => time()
+        ];
+        ksort($retired);
+        if(!settings::set('retiredIds', $retired, true)){
+            mklog(2, "Failed to save that server " . $id . "'s id is retired");
+        }
+    }
+    /**
+     * The ids of deleted servers that aren't given to new servers yet, with how many backups each still has.
+     *
+     * @return array A list of ['id', 'name', 'type', 'version', 'node', 'deletedAt', 'backups' (count, or null if its PC can't be reached), 'backupBytes', 'error'].
+     */
+    public static function listRetiredServers():array{
+        $list = [];
+        foreach(self::retiredIds() as $id => $info){
+            $id = (string) $id;
+            $backups = self::retiredBackupsOn($id, (string) $info['node']);
+            $list[] = $info + ['id' => $id, 'backups' => $backups['count'] ?? null, 'backupBytes' => $backups['bytes'] ?? null, 'error' => $backups === null ? "Its PC can't be reached" : ""];
+        }
+        return $list;
+    }
+    /**
+     * Deletes every backup of a deleted server, so its id can be freed.
+     *
+     * @return array ['success' => bool, 'error', 'deleted' => how many].
+     */
+    public static function deleteRetiredBackups(string $id):array{
+        $info = self::retiredIds()[$id] ?? null;
+        if($info === null){
+            return ['success' => false, 'error' => "Server " . $id . " isn't a deleted server", 'deleted' => 0];
+        }
+        if($info['node'] === ""){
+            return self::deleteAllBackups($id);
+        }
+        $result = self::nodeForward((string) $info['node'], "deleteAllBackups", [$id]);
+        return $result['success'] && is_array($result['result']) ? $result['result'] : ['success' => false, 'error' => $result['error'] !== "" ? $result['error'] : "Its PC can't be reached", 'deleted' => 0];
+    }
+    /**
+     * Lets a deleted server's id be given to a new server again. Refused while it still has backups, as a new server would take them as its own.
+     *
+     * @return array ['success' => bool, 'error'].
+     */
+    public static function freeRetiredId(string $id):array{
+        $info = self::retiredIds()[$id] ?? null;
+        if($info === null){
+            return ['success' => false, 'error' => "Server " . $id . " isn't a deleted server"];
+        }
+        $backups = self::retiredBackupsOn($id, (string) $info['node']);
+        if($backups === null){
+            return ['success' => false, 'error' => "The PC server " . $id . " was on can't be reached to check it has no backups left"];
+        }
+        if($backups['count'] > 0){
+            return ['success' => false, 'error' => "Server " . $id . " still has " . $backups['count'] . ($backups['count'] === 1 ? " backup, delete it first" : " backups, delete them first")];
+        }
+        // Its backupState.json and old backup times go too, so a new server with the id doesn't get them.
+        if($info['node'] === ""){
+            self::deleteAllBackups($id);
+            self::forgetServerMemory($id);
+        }
+        else{
+            self::nodeForward((string) $info['node'], "deleteAllBackups", [$id]);
+            self::nodeForward((string) $info['node'], "forgetServerMemory", [$id]);
+        }
+        $retired = self::retiredIds();
+        unset($retired[$id]);
+        if(!settings::set('retiredIds', $retired, true)){
+            return ['success' => false, 'error' => "The list of deleted servers couldn't be saved"];
+        }
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * How many backups a deleted server has on its PC, null if that PC can't be reached.
+     */
+    private static function retiredBackupsOn(string $id, string $nodeName):?array{
+        if($nodeName === ""){
+            return self::retiredBackupInfo($id);
+        }
+        $result = self::nodeForward($nodeName, "retiredBackupInfo", [$id]);
+        return $result['success'] && is_array($result['result']) ? $result['result'] : null;
+    }
+    /**
+     * How many backups a server that isn't on this PC has in this PC's backups folder.
+     * @internal
+     *
+     * @return array ['count', 'bytes'].
+     */
+    public static function retiredBackupInfo(string $id):array{
+        $folder = self::backupsFolder($id);
+        $count = 0;
+        $bytes = 0;
+        foreach($folder !== null && is_dir($folder) ? (glob(self::joinPath($folder, "*.rar")) ?: []) : [] as $file){
+            $count++;
+            $bytes += (int) @filesize($file);
+        }
+        return ['count' => $count, 'bytes' => $bytes];
+    }
+    /**
+     * Deletes every backup in this PC's backups folder of a server that isn't on this PC, and its backupState.json.
+     * @internal Use deleteRetiredBackups().
+     */
+    public static function deleteAllBackups(string $id):array{
+        if(preg_match('/^\d{3}$/', $id) !== 1 || self::validateId($id, false)){
+            return ['success' => false, 'error' => "Server " . $id . " is on this PC, its backups can be deleted on its Backups page", 'deleted' => 0];
+        }
+        $folder = self::backupsFolder($id);
+        if($folder === null){
+            return ['success' => true, 'error' => "", 'deleted' => 0];
+        }
+        if(!is_dir($folder)){
+            self::forgetLegacyBackupState($id, dirname($folder));
+            return ['success' => true, 'error' => "", 'deleted' => 0];
+        }
+        $deleted = 0;
+        $failed = [];
+        foreach(glob(self::joinPath($folder, "*.rar")) ?: [] as $file){
+            if(@unlink($file)){
+                $deleted++;
+            }
+            else{
+                $failed[] = basename($file);
+            }
+        }
+        if($failed !== []){
+            return ['success' => false, 'error' => "Couldn't delete " . implode(", ", $failed), 'deleted' => $deleted];
+        }
+        $statePath = self::joinPath($folder, "backupState.json");
+        if(is_file($statePath)){
+            @unlink($statePath);
+        }
+        self::forgetLegacyBackupState($id, dirname($folder));
+        @rmdir($folder);
+        mklog(1, "Deleted the " . $deleted . " backups of deleted server " . $id);
+        return ['success' => true, 'error' => "", 'deleted' => $deleted];
     }
     //All servers
     /**

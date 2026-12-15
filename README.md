@@ -6,6 +6,35 @@ Each server runs with the Java it needs, installed through the e_java package wh
 (the server's exactJavaVersion, e.g. Java 21 for 1.21.1 even when Java 25 is installed), types that only say a minimum (Velocity and Waterfall) use the oldest installed Java that is at least the server's minJavaVersion.
 Servers made by older versions of mcservers have their Java worked out once when PHP-CLI next starts. Backups need RAR, which the e_rar package can install (on Ubuntu that is RARLAB's rar from apt).
 
+# Server types
+The types are vanilla, paper, purpur, forge, neoforge, velocity and waterfall, see typeInfo.json.
+- **Forge** and **NeoForge** are set up by their installer, through the forge_installer and neoforge_installer packages, which read the versions there are from Forge's and NeoForge's Maven repositories (again after an hour, and saved for when they can't be reached). Only Minecraft 1.17 and newer are offered for Forge, NeoForge goes back to 1.20.1. A NeoForge server's special version is its NeoForge version, e.g. 21.1.77 for Minecraft 1.21.1, 26.1.2.130 for 26.1.2, and 47.1.106 for 1.20.1 (installed like Forge). The installer's output is saved to installer.log in the server's folder.
+- Forge's recommended build for a Minecraft version (from its promotions_slim.json, the recommended label on Forge's website) is the default, and labelled "(recommended)" on the website. Not every version has one, those default to the newest build.
+- NeoForge has two channels: stable (only the NeoForge versions that aren't betas, and only the Minecraft versions that have one) and beta (every version, including those ending in -beta).
+- Velocity has a recommended channel, the default: its releases. Snapshots only have builds in the less stable channels, and versions without builds in the chosen channel aren't listed.
+- If making a server fails part way, such as its installer failing, its folder is deleted so its id can be used again.
+
+## Making servers in the background
+**createServerOn()**, which the website uses, makes Forge and NeoForge servers in the background, like updates (see below): it picks an id, starts a separate PHP-CLI process (createWorker) on the server's PC that runs createServer() with that id, and returns the id straight away. Meanwhile getManagerStates lists the server with the state "installing" (so its id isn't given out again), and the **creationStatus** action (id) says how it is going: ['status' => creating, done, failed or unknown, 'error', 'type', 'version', 'specialVersion', 'name', 'startedAt', 'finishedAt']. What is being made, and how it went, is in [servers folder]/creating/[id].json for a day, with the process's output in [id].log next to it, and the installer's output in [id]-installer.log if making the server failed (its folder is deleted). Other types are made straight away as before.
+
+# Deleting servers
+**deleteServer(id)** moves the server's folder to [servers folder]/deleted/[id]-[time], and leaves its backups where they are. Its id is then retired: it isn't given to a new server, which would otherwise take on the old server's backups (and its automatic backups could delete them). The main PC keeps the list for every PC, servers deleted before mcservers 1.39.0 are added from the deleted folder.
+- **listRetiredServers()**: the retired ids, with how many backups each still has: a list of ['id', 'name', 'type', 'version', 'node', 'deletedAt', 'backups', 'backupBytes', 'error'].
+- **deleteRetiredBackups(id)**: deletes every backup a deleted server still has, on the PC it was on.
+- **freeRetiredId(id)**: lets the id be given to a new server again. Refused while it still has backups.
+
+On Windows a folder can't be moved while a program has a file in it open, so moving it is tried for 10 seconds. **deleteServerResult(id)** (the deleteServerResult action) deletes without asking and says why it couldn't: ['success', 'error'].
+
+Deleting a server also clears what the server manager remembered about it (its console, its last backup and update results) and its files in the updating and creating folders. The website lists deleted servers under the servers list.
+
+# Updating servers
+**updateServer(id, version, keepArgs)** updates a stopped server to another version (version is an array with version and specialVersion, or the latest if left out). Types with a jar (vanilla, Paper, Purpur, Velocity, Waterfall) have the new jar copied in. Types made with an installer (Forge, NeoForge) have the new version's installer run in the server's folder, which adds the new version's libraries next to the old ones and leaves the worlds, mods and configs alone:
+- Only once the installer has worked, and the file the server starts from is there (setup.installedFile), is the server changed to the new version. If anything fails, the server stays on its old version and still starts.
+- The old version's own files are then deleted (setup.versionFiles), such as its libraries folder and, for Forge 1.20.3 and newer, its shim jar. A version that starts differently from the old one has its jarFile and customArgs changed to suit, e.g. Forge 1.20.4 starts from a shim jar where 1.20.1 starts from an arguments file.
+- Mods aren't updated. A new Minecraft version usually needs new versions of them.
+
+The manager's **queueUpdate** action (the website's Update page uses it) does this in the background: a running server is stopped (players are warned for 10 seconds) and started again afterwards, and it can be backed up first as a backup by hand. Jar types are then updated straight away. Installer types are updated by a separate PHP-CLI process (updateWorker), as installers take minutes, so the server manager carries on meanwhile and the server's state is "updating". What that process is installing, and how it went, is in [servers folder]/updating/[id].json, with its output in [id].log next to it. While it runs the server can't be started, backed up, restored, moved or deleted, even if the server manager is restarted meanwhile (for up to an hour).
+
 # Backups
 Backups are RAR archives of the whole server folder, saved in the backups folder as [server id]/[backup name].rar, the server's mcserversInfo.json is inside the archive.
 A running server is stopped for a backup (so the backup is complete), and started again afterwards. Backups are done one at a time.
@@ -26,7 +55,7 @@ A backup on the PC the server is on can be restored with the manager's **queueRe
 On Windows, when the backups folder is inside a OneDrive folder (one named by the OneDrive, OneDriveConsumer or OneDriveCommercial environment variables, or a folder named OneDrive or "OneDrive - [organisation]"), backups can be kept online-only to save space on the PC:
 - **setBackupStorage(id, name, where)** makes a backup online-only ("online", `attrib +U -P`, OneDrive frees its space once it has uploaded it) or always kept on the PC ("local", `attrib -U +P`, downloading it if it is online-only). **backupStorage(id)** says where each backup is: local, online or pinned (always on the PC), read with one attrib command. backupOverview() gives it as each backup's **storage**, with **oneDrive** (the OneDrive folder, or null).
 - PCs can share one backups folder, such as nodes reaching the main PC's OneDrive folder through a network share. The PC with the OneDrive folder does the OneDrive things (attrib) for every server's backups in it, wherever the server is: a mcservers-backups.json marker in the backups folder says which PC that is (the main PC claims its own), and a node whose backups folder is the main PC's (the same marker) leaves it to the main PC. Network paths (\\\\server\\share) are never treated as OneDrive. The main PC fills in each backup's storage for the website and makes the node's servers' backups online-only, getting their settings with **onlineOnlyInfo()**.
-- With **onlineOnly** on in a server's autoBackup settings, every backup but the newest is made online-only once it is **onlineOnlyAfterHours** old (24 by default, giving OneDrive time to upload it), checked every 10 minutes. Backups kept on the PC by hand are left alone. An online-only backup can still be restored, OneDrive downloads it when it is read.
+- With **onlineOnly** on in a server's autoBackup settings, every backup but the newest is made online-only once it is **onlineOnlyAfterHours** old (12 by default, giving OneDrive time to upload it), checked every 10 minutes. Backups kept on the PC by hand are left alone. An online-only backup can still be restored, OneDrive downloads it when it is read.
 <br>
 
 For function documentation see https://www.tomgriffiths.net/php-cli/docs/packages/mcservers.html.
@@ -174,7 +203,9 @@ Server data is the information stored in the mcserversInfo.json file that is in 
     - **stopCommand**: A string specifying the command sent to the minecraft server to get it to stop.
 - **setup**: An array containing information on how to set up and update the server.
     - **jarPathFunction**: A string/boolean containing some code that returns where mcservers can find the correct jar file that should be put into the servers folder or false if there is no code to run.
-    - **installerFunction**: A string/boolean containing some code that is run to install any required server software or false if there is no code to run, the code must return a truthy value on success.
+    - **installerFunction**: A string/boolean containing some code that is run to install any required server software or false if there is no code to run, the code must return a truthy value on success. It is run in the server's folder again to update the server. If its package has a lastError() function, that says why it failed.
+    - **installedFile**: A string/boolean, the file in the server's folder that an installer makes for a version and the server starts from (string replacements work), e.g. Forge's win_args.txt. Creating or updating the server fails if it isn't there after the installer has run. false if there is none.
+    - **versionFiles**: An array of name => file or folder in the server's folder that belongs to one version (string replacements work), deleted after updating to another version. Types and version overrides can add to it, e.g. Forge 1.20.3 and newer add their shim jar.
     - **startServerToMakeConfigFiles**: A boolean specifying weather the server should be started during initial setup to generate config files, this does not stop config file modification during setup.
 - **abilities**: An array containing what the server can do, things like mods and plugins.
     - **mods**: A boolean specifying weather the server supports mods.
@@ -201,7 +232,7 @@ Server data is the information stored in the mcserversInfo.json file that is in 
     - **maxSizeGB**: The most space the server's automatic backups may use together, the oldest are deleted to stay under it (the newest is always kept), 0 for no limit.
     - **skipIfUnused**: A boolean specifying whether to skip the backup when the server hasn't been started since its last backup.
     - **warnPlayersMinutes**: How many minutes players are warned before a running server is stopped for the backup, can be a fraction e.g. 0.5.
-    - **onlineOnly**: When the backups folder is in OneDrive, make every backup but the newest online-only (see Backups), false by default. **onlineOnlyAfterHours**: once a backup is this many hours old, 24 by default.
+    - **onlineOnly**: When the backups folder is in OneDrive, make every backup but the newest online-only (see Backups), false by default. **onlineOnlyAfterHours**: once a backup is this many hours old, 12 by default.
 - **specialSettings**: An array containing information on special settings the server has.
 
 See the serverData example at the bottom of this readme.
@@ -300,6 +331,7 @@ Data things (their absence means there is no code that does that):
 - **specialVersionSuccessType**: A string containing the gettype() of the return success type for specialVersion, the default is string but this can be set to any type, e.g. "integer" for paper build numbers.
 - **listSpecialVersions**: A string containing some code that returns an array list of the available special versions the server type has for a specific minecraft version.
 - **channels**: An array that contains a list of channels the server type can get updates from, the channels are of type string, the first channel is the default and the order should be most stable to least stable, as the items above the selected channel are included, see the example for papermc below, if beta is selected, that will include beta and any channels above it, which will be beta and stable, so selecting beta simply enables beta releases being available as well as stable.
+- **recommendedSpecialVersion**: A string containing some code that returns the special version the type recommends for a Minecraft version (string or integer), or null if there is none, e.g. Forge's recommended builds. It is the default on the website.
 - **customArgs**: A string containing some code that gets the recommended custom jvm arguments for the current server type and returns them as a string.
 - **exactJavaVersion**: A string containing some code that gets the major java version the server should run on exactly, it should return an integer or numeric string. `mcservers::minecraftJavaVersion('<version>')` gives the Java a Minecraft version is made for, as a long term support version. Types with neither this nor minimumJavaVersion use that too.
 - **minimumJavaVersion**: A string containing some code that gets the minimum required major java version that is required to run the server, used for types without exactJavaVersion, it should return a integer or numeric string or float, version numbers with 2 dots do not work here.
@@ -347,18 +379,21 @@ The managers response will be an array with a success set, which is a boolean in
   - **message**: said to players as the first warning instead of "The server is restarting for a backup in ...". Reminders follow at 30, 10, 5 and 1 minutes and 10 seconds.
 
   Waiting for its time doesn't hold up other servers' backups, only the stopping and backing up is done one server at a time.
+  A backup, restore or update that is only waiting so players can be warned (warnSeconds, or an automatic backup's warnPlayersMinutes) goes ahead straight away if the server is stopped meanwhile. One waiting for delaySeconds still waits.
+  Turning automatic backups off (setAutoBackupSettings) cancels an automatic backup that hasn't started yet.
 - **queueRestore**: Restores one of the server's backups on this PC, see Backups. The extra data is an array with **backup** (its name), **backupFirst** (back up the server as it is now first, true by default), **keepBackup** (true by default) and **warnSeconds** (10 by default). Its job's phases are those of a backup, then restoring (extracting) and cleaning (deleting the replaced files), and the server's state is "restoring" while it is extracted. Its result in backupStatus's lastResult has **kind** "restore", **beforeName** (the backup made first) and **warnings**, such as the backup having a different port.
-- **cancelBackup**: Cancels the server's queued backup, restart or restore, if it hasn't started stopping the server yet. Players who were warned are told.
+- **queueUpdate**: Updates the server to another version, see Updating servers. The extra data is an array with **version**, **specialVersion** (the latest build of the version if left out), **backupFirst** (true by default) and **warnSeconds** (10 by default). A build that isn't one of the version's is refused. Its job's phases are those of a backup, then updating while an installer runs. Its result in backupStatus's lastResult has **kind** "update", **name** (the version, e.g. "1.21.1 (21.1.77)"), **beforeName** and **warnings**.
+- **cancelBackup**: Cancels the server's queued backup, restart, restore or update, if it hasn't started stopping the server yet. Players who were warned are told.
 - **setSettings**: Changes the server's main settings, see Settings. The extra data is key => value. The response has **changed**, **restartNeeded**, **reloaded** and **proxies**.
 - **whitelistSet**: Changes the server's whitelist. The extra data is an array with any of **add** (a list of ['uuid', 'name']), **remove** (a list of UUIDs) and **enabled** (bool). A running server is told with `whitelist on/off` and `whitelist reload` (`globalwhitelist reload` for a proxy). The response has **changed**, **reloaded** and the new **whitelist**.
 - **queueRestart**: Stops the server and starts it again, with the same warnings as backups. The extra data can be an array with **warnSeconds** (10 by default) and **message**. Proxies have no say command, so their players aren't warned.
 - **proxyRoutes**, **proxySaveRoutes**, **proxyChecks**, **proxyFix**: For a Velocity proxy, see Proxies above. proxySaveRoutes takes ['routes', 'default' (a list of servers), 'keep'] and reloads a running proxy, its response lists servers that need a restart for server-ip as **restartNeeded**. proxyChecks also says when a running server's settings changed since it started. proxyFix takes ['fix', 'server'] and its response has **restart**, the id of a running server that needs a restart for the fix, or null.
-- **backupStatus**: Gets the server's queued or running backup as **job** (name, auto, phase, message, startAt, secondsLeft and waitingForAnotherBackup, or null) and how its last queued backup went as **lastResult** (name, success, error and time, or null). The phase is waiting (until startAt), queued (time is up, waiting for another server's backup or for the server to finish starting), stopping or backup.
+- **backupStatus**: Gets the server's queued or running backup as **job** (kind, name, auto, phase, message, startAt, secondsLeft and waitingForAnotherBackup, or null) and how its last queued backup, restart, restore or update went as **lastResult** (kind, name, success, error and time, or null). The kind is backup, restart, restore or update. The phase is waiting (until startAt), queued (time is up, waiting for another server's backup or for the server to finish starting), stopping or backup, then restoring and cleaning for restores and updating for updates.
 - **kill**: Kills the minecraft server process or the backup process, whichever is running, if both are somehow running, it will kill the minecraft server first and a second go will be needed to get the backup process.
 
 ## Server stats
 Server stats is the data sent back from the server manager in the "stats" array in the response.
-- **state**: A string containing the servers state, it can be stopped, starting, online, stopping or backup.
+- **state**: A string containing the servers state, it can be stopped, starting, online, stopping, backup, restoring or updating (moving on the main PC). getManagerStates also lists servers being made in the background as installing, with **creating** set to true.
 - **pid**: An integer specifying the pid of the minecraft server, or a string "unknown" if the minecraft server does not have a pid.
 - **cpu**: An integer specifying the cpu percentage the minecraft server is currently using.
 - **memory**: An integer specifying how much memory in MB the minecraft server is currently using.
@@ -433,7 +468,7 @@ Here is an example of the mcserversInfo.json file that holds the server data for
         "skipIfUnused": true,
         "warnPlayersMinutes": 5,
         "onlineOnly": false,
-        "onlineOnlyAfterHours": 24
+        "onlineOnlyAfterHours": 12
     },
     "specialSettings": []
 }
