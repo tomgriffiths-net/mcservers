@@ -18,6 +18,7 @@ class mcservers{
     private static $isMoveWorker = false;
     private static $lastMoveTick = 0;
     private static $lastOnlineOnlyCheck = 0;
+    private static $lastFileError = null;     // Why ensureDir() or writeFileSafely() last failed, for warnings
     //CLI functions
     /**
      * @internal
@@ -6307,12 +6308,17 @@ class mcservers{
     private static function writeFileSafely(string $file, string $contents):bool{
         $temp = $file . ".mcservers-new";
         if(@file_put_contents($temp, $contents) !== strlen($contents)){
+            self::$lastFileError = $temp . " couldn't be written (" . (error_get_last()['message'] ?? "unknown error") . ")";
             @unlink($temp);
             return false;
         }
         if(!@rename($temp, $file)){
-            // Windows can refuse to rename over a file something has open, writing it directly is the next best thing.
+            $renameError = error_get_last()['message'] ?? "unknown error";
+            // Windows can refuse to rename over a file something has open (such as OneDrive while it uploads it), writing it directly is the next best thing.
             $written = @file_put_contents($file, $contents) === strlen($contents);
+            if(!$written){
+                self::$lastFileError = $file . " couldn't be replaced (" . $renameError . ") or written (" . (error_get_last()['message'] ?? "unknown error") . ")";
+            }
             @unlink($temp);
             return $written;
         }
@@ -7461,8 +7467,9 @@ class mcservers{
             return;
         }
         $state[$key] = $value;
+        self::$lastFileError = null;
         if(!self::ensureDir($folder) || !self::writeFileSafely(self::joinPath($folder, "backupState.json"), (string) json_encode($state, JSON_PRETTY_PRINT))){
-            mklog(2, "Failed to save the backup state of server " . $id);
+            mklog(2, "Failed to save the backup state of server " . $id . ": " . (self::$lastFileError ?? "unknown error"));
         }
     }
     /**
@@ -8341,23 +8348,40 @@ class mcservers{
      */
     private static function ensureDir(string $dir):bool{
         $dir = self::joinPath($dir);
-        if(is_dir($dir)){
+        // PHP on Windows can't stat the root of a network share (\\server\share, or a drive mapped to one such as M:\), so is_dir() says
+        // it isn't there, and may say so for folders in it too. It can be opened though.
+        if(is_dir($dir) || self::canOpenDir($dir)){
             return true;
         }
         $parent = dirname($dir);
         if($parent === $dir || $parent === "." || $parent === ""){
-            // PHP on Windows can't stat the root of a network share (\\server\share, or a drive mapped to one such as M:\), so is_dir() says
-            // it isn't there. It can be listed though.
-            return @scandir($dir) !== false;
+            self::$lastFileError = "the drive or share " . $dir . " isn't there";
+            return false;
         }
         if(file_exists($dir)){
+            self::$lastFileError = $dir . " is a file, not a folder";
             return false;
         }
         if(!self::ensureDir($parent)){
             return false;
         }
         mklog(0, "Creating directory " . $dir);
-        return @mkdir($dir) || is_dir($dir);
+        error_clear_last();
+        $made = @mkdir($dir);
+        $mkdirError = error_get_last()['message'] ?? "unknown error";
+        if($made || is_dir($dir) || self::canOpenDir($dir)){
+            return true;
+        }
+        self::$lastFileError = "the folder " . $dir . " couldn't be made (" . $mkdirError . ")";
+        return false;
+    }
+    private static function canOpenDir(string $dir):bool{
+        $handle = @opendir($dir);
+        if($handle === false){
+            return false;
+        }
+        closedir($handle);
+        return true;
     }
     /**
      * Reads a path setting, a setting saved on Windows with backslashes still works on Linux.
