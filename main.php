@@ -2363,6 +2363,22 @@ class mcservers{
                 "function" => "mcservers::nodeCall",
                 "args" => ["listContents", "--0", "--1"]
             ],
+            "contentUpdates" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["contentUpdates", "--0", "--1"]
+            ],
+            "updateContent" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["updateContent", "--0", "--1", "--2"]
+            ],
+            "linkContent" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["linkContent", "--0", "--1", "--2", "--3"]
+            ],
+            "unlinkContent" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["unlinkContent", "--0", "--1", "--2"]
+            ],
             "addModrinthContentToServer" => [
                 "function" => "mcservers::nodeCall",
                 "args" => ["addModrinthContentToServer", "--0", "--1", "--2", "--3"]
@@ -3707,6 +3723,10 @@ class mcservers{
         'writeServerPropertiesFile' => ['writeServerPropertiesFile', 'id'],
         'editServerPropertiesFile' => ['editServerPropertiesFile', 'id'],
         'listContents' => ['listContents', 'id'],
+        'contentUpdates' => ['contentUpdates', 'id'],
+        'updateContent' => ['updateContent', 'id'],
+        'linkContent' => ['linkContent', 'id'],
+        'unlinkContent' => ['unlinkContent', 'id'],
         'addModrinthContentToServer' => ['addModrinthContentToServer', 'id'],
         // Only ever run on the PC asked, used by the main PC to talk to nodes.
         'nodeHello' => ['nodeHello', 'local'],
@@ -3729,7 +3749,7 @@ class mcservers{
     // Manager actions of proxies, which the main PC coordinates when the proxy and its servers can be on different PCs, see nodeProxy().
     private const NODE_PROXY_ACTIONS = ['proxyRoutes', 'proxySaveRoutes', 'proxyChecks', 'proxyFix'];
     // Actions that can take a long time on a node, such as downloading a server.
-    private const NODE_SLOW_ACTIONS = ['createServer', 'updateServer', 'deleteServer', 'deleteServerResult', 'addModrinthContentToServer'];
+    private const NODE_SLOW_ACTIONS = ['createServer', 'updateServer', 'deleteServer', 'deleteServerResult', 'addModrinthContentToServer', 'contentUpdates', 'updateContent', 'linkContent'];
 
     /**
      * Runs a communicator action here or on the node that has the server. See NODE_ROUTES.
@@ -9574,6 +9594,400 @@ class mcservers{
         }
 
         return $returnString;
+    }
+    /**
+     * Checks which of a server's mods, plugins or datapacks have newer versions on Modrinth for the server's loader and Minecraft version.
+     * Files added by hand that are on Modrinth are recognised by their hash, and linked to their Modrinth project from then on (the json
+     * file next to them). Files linked to a project with linkContent() are checked too, but which version they are can't always be told.
+     * A newer version is one of the same kind or more stable: a release is only updated to a release, a beta to a release or beta.
+     *
+     * @param string $id The server's id.
+     * @param string $type mod, plugin or datapack.
+     * @return array ['success' => bool, 'error', 'files' => file name => ['projectId' (or null if it isn't linked to Modrinth), 'title',
+     * 'linkedBy' (add: added from Modrinth, file: recognised by its hash, search: linked by hand, or null), 'installed' (['id', 'number',
+     * 'type'], or null if not known), 'latest' (['id', 'number', 'type', 'date', 'file'], or null if there is none for this server),
+     * 'update' (whether latest is newer than what is installed)]].
+     */
+    public static function contentUpdates(string $id, string $type):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'files' => []];
+        if(!self::validateId($id, false)){
+            return $fail("Server " . $id . " doesn't exist");
+        }
+        if(!in_array($type, ["mod", "plugin", "datapack"], true)){
+            return $fail("Only mods, plugins and datapacks can be updated");
+        }
+        $info = self::serverInfo($id);
+        $files = self::contentFiles($id, $type);
+        if(!is_array($info) || $files === null){
+            return $fail("The server's " . $type . "s couldn't be listed");
+        }
+        $loaders = self::contentLoaders($info, $type);
+        $gameVersion = (string) $info['version']['version'];
+
+        $hashes = [];
+        foreach($files as $name => $path){
+            $hash = self::cachedSha1($path);
+            if($hash !== null){
+                $hashes[$name] = $hash;
+            }
+        }
+        $byHash = modrinth_api::versionsFromHashes(array_values($hashes));
+        if(!is_array($byHash)){
+            return $fail("Modrinth couldn't be reached");
+        }
+
+        $entries = [];
+        $searchLinked = [];
+        foreach($files as $name => $path){
+            $side = is_file($path . ".json") ? json_decode((string) @file_get_contents($path . ".json"), true) : null;
+            $side = is_array($side) ? $side : null;
+            $version = isset($hashes[$name]) && is_array($byHash[$hashes[$name]] ?? null) ? $byHash[$hashes[$name]] : null;
+            $entry = ['projectId' => null, 'title' => null, 'linkedBy' => null, 'installed' => null, 'latest' => null, 'update' => false];
+
+            if($version !== null && is_string($version['project_id'] ?? null)){
+                // The file itself is on Modrinth, which says exactly what it is.
+                $linkedBy = $side !== null && ($side['projectId'] ?? null) === $version['project_id'] ? (string) ($side['linkedBy'] ?? "add") : "file";
+                $entry['projectId'] = $version['project_id'];
+                $entry['linkedBy'] = $linkedBy;
+                $entry['installed'] = self::versionSummary($version);
+                if($side === null || ($side['projectId'] ?? null) !== $version['project_id'] || ($side['versionId'] ?? null) !== ($version['id'] ?? null)){
+                    self::writeContentLink($path, (string) $version['project_id'], is_string($version['id'] ?? null) ? $version['id'] : null, $linkedBy);
+                }
+            }
+            elseif($side !== null && is_string($side['projectId'] ?? null) && ($side['custom'] ?? false) !== true){
+                $entry['projectId'] = $side['projectId'];
+                $entry['linkedBy'] = (string) ($side['linkedBy'] ?? "add");
+                if(is_string($side['versionId'] ?? null)){
+                    $entry['installed'] = ['id' => $side['versionId'], 'number' => null, 'type' => null, 'date' => null];
+                }
+                $searchLinked[$name] = $side['projectId'];
+            }
+            $entries[$name] = $entry;
+        }
+
+        // The newest versions of files Modrinth recognised, asked for in groups by how stable the installed version is.
+        $groups = ['release' => [], 'beta' => [], 'alpha' => []];
+        $nameOfHash = [];
+        foreach($entries as $name => $entry){
+            if($entry['installed'] !== null && isset($hashes[$name]) && !isset($searchLinked[$name])){
+                $groups[$entry['installed']['type'] ?? "release"][] = $hashes[$name];
+                $nameOfHash[$hashes[$name]] = $name;
+            }
+        }
+        $allowed = ['release' => ["release"], 'beta' => ["release", "beta"], 'alpha' => ["release", "beta", "alpha"]];
+        $latestByHash = [];
+        foreach($groups as $kind => $groupHashes){
+            if($groupHashes === []){
+                continue;
+            }
+            $latest = modrinth_api::latestVersionsFromHashes($groupHashes, $loaders, [$gameVersion], $allowed[$kind] ?? ["release"]);
+            if(is_array($latest)){
+                $latestByHash += $latest;
+                continue;
+            }
+            // Modrinth wouldn't say by the files' hashes, so each project's versions are looked through instead.
+            foreach($groupHashes as $hash){
+                $versions = modrinth_api::listProjectVersions((string) $entries[$nameOfHash[$hash]]['projectId'], $gameVersion, false, false);
+                if(!is_array($versions)){
+                    return $fail("Modrinth couldn't be reached");
+                }
+                $best = self::bestContentVersion($versions, $loaders, $allowed[$kind] ?? ["release"]);
+                if($best !== null){
+                    $latestByHash[$hash] = $best;
+                }
+            }
+        }
+        // Files linked to a project without Modrinth knowing the file: the newest release for this server, or newest beta or alpha if there is none.
+        foreach($searchLinked as $name => $projectId){
+            $versions = modrinth_api::listProjectVersions($projectId, $gameVersion, false, false);
+            foreach(is_array($versions) ? $versions : [] as $candidate){
+                // The installed version, when it is known, for its number and date.
+                if(is_array($candidate) && $entries[$name]['installed'] !== null && ($candidate['id'] ?? null) === $entries[$name]['installed']['id']){
+                    $entries[$name]['installed'] = self::versionSummary($candidate);
+                }
+            }
+            $best = self::bestContentVersion(is_array($versions) ? $versions : [], $loaders, ["release", "beta", "alpha"]);
+            if($best !== null){
+                $latestByHash["linked:" . $name] = $best;
+            }
+        }
+
+        $titles = modrinth_api::getProjects(array_values(array_filter(array_column($entries, 'projectId'))));
+        foreach($entries as $name => &$entry){
+            if($entry['projectId'] === null){
+                continue;
+            }
+            $entry['title'] = is_array($titles) ? ($titles[$entry['projectId']]['title'] ?? null) : null;
+            $latest = $latestByHash[isset($searchLinked[$name]) ? "linked:" . $name : ($hashes[$name] ?? "")] ?? null;
+            if(!is_array($latest)){
+                continue;
+            }
+            $entry['latest'] = self::versionSummary($latest);
+            $installed = $entry['installed'];
+            $entry['update'] = $installed === null
+                || ($installed['id'] !== $entry['latest']['id'] && ($installed['date'] === null || strcmp((string) $entry['latest']['date'], (string) $installed['date']) > 0));
+        }
+        unset($entry);
+
+        return ['success' => true, 'error' => "", 'files' => $entries];
+    }
+    /**
+     * Updates some of a server's mods, plugins or datapacks to the newest versions contentUpdates() finds. The new version's file
+     * replaces the old one, and anything it now needs that isn't there is added too. The server has to be stopped, as a running
+     * server's files can't be replaced on Windows.
+     *
+     * @param array $fileNames The files to update.
+     * @return array ['success' => bool (all of them were updated), 'error', 'results' => file name => ['success', 'error', 'file' (the new file), 'added' (files it needed that were added)]].
+     */
+    public static function updateContent(string $id, string $type, array $fileNames):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'results' => []];
+        $state = self::contentServerState($id);
+        if($state !== "stopped"){
+            return $fail("Stop the server to update its " . $type . "s");
+        }
+        $check = self::contentUpdates($id, $type);
+        if(!$check['success']){
+            return $fail($check['error']);
+        }
+        $info = self::serverInfo($id);
+        $files = self::contentFiles($id, $type) ?? [];
+        $loaders = self::contentLoaders($info, $type);
+
+        $results = [];
+        foreach($fileNames as $fileName){
+            $fileName = (string) $fileName;
+            $entry = $check['files'][$fileName] ?? null;
+            if(!is_array($entry) || !isset($files[$fileName])){
+                $results[$fileName] = ['success' => false, 'error' => "It isn't there", 'file' => null, 'added' => []];
+                continue;
+            }
+            if(!$entry['update'] || $entry['latest'] === null){
+                $results[$fileName] = ['success' => false, 'error' => "There is no newer version", 'file' => null, 'added' => []];
+                continue;
+            }
+            $results[$fileName] = self::replaceContent($id, $type, $files[$fileName], (string) $entry['projectId'], (string) $entry['latest']['id'], (string) $info['version']['version'], $loaders[0]);
+        }
+        $failed = array_filter($results, fn($result) => !$result['success']);
+        return ['success' => $failed === [], 'error' => $failed === [] ? "" : count($failed) . " couldn't be updated", 'results' => $results];
+    }
+    /**
+     * Links a file added by hand to its Modrinth project, so it can be updated. Which version it is is found from its file name if
+     * the project has a file with that name.
+     *
+     * @return array ['success' => bool, 'error', 'versionId' => the version it is, or null if that couldn't be told].
+     */
+    public static function linkContent(string $id, string $type, string $fileName, string $projectId):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error, 'versionId' => null];
+        $files = self::validateId($id, false) && in_array($type, ["mod", "plugin", "datapack"], true) ? self::contentFiles($id, $type) : null;
+        if($files === null || !isset($files[$fileName])){
+            return $fail($fileName . " isn't one of the server's " . $type . "s");
+        }
+        if(preg_match('/^[A-Za-z0-9]+$/', $projectId) !== 1){
+            return $fail("Invalid project id");
+        }
+        $versions = modrinth_api::listProjectVersions($projectId, false, false, false);
+        if(!is_array($versions)){
+            return $fail("That project couldn't be found on Modrinth");
+        }
+        $versionId = null;
+        foreach($versions as $version){
+            foreach(is_array($version['files'] ?? null) ? $version['files'] : [] as $file){
+                if(is_array($file) && ($file['filename'] ?? null) === $fileName && is_string($version['id'] ?? null)){
+                    $versionId = $version['id'];
+                    break 2;
+                }
+            }
+        }
+        if(!self::writeContentLink($files[$fileName], $projectId, $versionId, "search")){
+            return $fail("The link couldn't be saved next to the file");
+        }
+        return ['success' => true, 'error' => "", 'versionId' => $versionId];
+    }
+    /**
+     * Forgets which Modrinth project a file is from (deletes the json file next to it).
+     */
+    public static function unlinkContent(string $id, string $type, string $fileName):array{
+        $files = self::validateId($id, false) && in_array($type, ["mod", "plugin", "datapack"], true) ? self::contentFiles($id, $type) : null;
+        if($files === null || !isset($files[$fileName])){
+            return ['success' => false, 'error' => $fileName . " isn't one of the server's " . $type . "s"];
+        }
+        $side = $files[$fileName] . ".json";
+        if(is_file($side) && !@unlink($side)){
+            return ['success' => false, 'error' => "The link next to the file couldn't be deleted"];
+        }
+        return ['success' => true, 'error' => ""];
+    }
+    /**
+     * Puts a Modrinth version in place of a file, see updateContent().
+     */
+    private static function replaceContent(string $id, string $type, string $oldPath, string $projectId, string $versionId, string $gameVersion, string $loader):array{
+        $result = ['success' => false, 'error' => "", 'file' => null, 'added' => []];
+        $downloads = modrinth_api::downloadFile($projectId, $versionId, $gameVersion, $loader);
+        if(!is_array($downloads) || $downloads === []){
+            $result['error'] = "The new version, or something it needs, couldn't be downloaded";
+            return $result;
+        }
+        $info = self::serverInfo($id);
+        foreach($downloads as $download){
+            if(($info['abilities'][$download['type'] . 's'] ?? false) !== true){
+                $result['error'] = "The new version needs a " . $download['type'] . ", which this server can't have";
+                return $result;
+            }
+        }
+
+        $main = array_shift($downloads);
+        $destination = self::getTypeDestination($id, $type, $main['file']);
+        if(!is_string($destination) || $destination === "server.properties"){
+            $result['error'] = "Where it goes couldn't be worked out";
+            return $result;
+        }
+        // Copied next to it first, so a failed copy leaves the old file as it was.
+        $temporary = $destination . ".download";
+        if(!files::copyFile($main['file'], $temporary) || !@rename($temporary, $destination)){
+            @unlink($temporary);
+            $result['error'] = "The new file couldn't be put in place";
+            return $result;
+        }
+        self::writeContentLink($destination, $projectId, $versionId, "add");
+        $result['file'] = basename($destination);
+        if(realpath($destination) !== realpath($oldPath)){
+            if(!@unlink($oldPath)){
+                $result['error'] = "The new version is there, but the old file " . basename($oldPath) . " couldn't be deleted, delete it before starting the server";
+                return $result;
+            }
+            @unlink($oldPath . ".json");
+        }
+
+        // What the new version needs that isn't there already. A project that is there is left as it is, it can be updated itself.
+        foreach($downloads as $download){
+            $present = false;
+            foreach(self::contentFiles($id, $download['type']) ?? [] as $path){
+                $side = json_decode((string) @file_get_contents($path . ".json"), true);
+                if(is_array($side) && ($side['projectId'] ?? null) === $download['projectId']){
+                    $present = true;
+                    break;
+                }
+            }
+            if($present){
+                continue;
+            }
+            $depDestination = self::getTypeDestination($id, $download['type'], $download['file']);
+            if(is_string($depDestination) && $depDestination !== "server.properties" && (is_file($depDestination) || files::copyFile($download['file'], $depDestination))){
+                self::writeContentLink($depDestination, $download['projectId'], $download['versionId'], "add");
+                $result['added'][] = basename($depDestination);
+            }
+            else{
+                $result['error'] = "It needs " . basename($download['file']) . ", which couldn't be added";
+                return $result;
+            }
+        }
+        $result['success'] = true;
+        return $result;
+    }
+    /**
+     * The version to update to from a project's versions: the newest release for the loaders, or the newest beta or alpha if there is
+     * none (of the types allowed).
+     */
+    private static function bestContentVersion(array $versions, array $loaders, array $types):?array{
+        $best = null;
+        $bestRank = 0;
+        foreach($versions as $candidate){
+            if(!is_array($candidate) || array_intersect($loaders, (array) ($candidate['loaders'] ?? [])) === [] || !in_array($candidate['version_type'] ?? "release", $types, true)){
+                continue;
+            }
+            $rank = ['release' => 3, 'beta' => 2, 'alpha' => 1][$candidate['version_type'] ?? "release"] ?? 1;
+            if($best === null || $rank > $bestRank || ($rank === $bestRank && strcmp((string) ($candidate['date_published'] ?? ""), (string) ($best['date_published'] ?? "")) > 0)){
+                $best = $candidate;
+                $bestRank = $rank;
+            }
+        }
+        return $best;
+    }
+    /**
+     * The files of a type of content, without the json files next to them: file name => path. Null if they can't be listed.
+     */
+    private static function contentFiles(string $id, string $type):?array{
+        $destination = self::getTypeDestination($id, $type, "*");
+        if(!is_string($destination) || $destination === "server.properties"){
+            return null;
+        }
+        $files = [];
+        foreach(glob($destination) ?: [] as $path){
+            if(!is_file($path) || (str_ends_with($path, ".json") && file_exists(substr($path, 0, -5))) || str_ends_with($path, ".download")){
+                continue;
+            }
+            $files[basename($path)] = $path;
+        }
+        ksort($files, SORT_NATURAL | SORT_FLAG_CASE);
+        return $files;
+    }
+    /**
+     * The Modrinth loaders content for a server can be made for.
+     */
+    private static function contentLoaders(array $info, string $type):array{
+        if($type === "datapack"){
+            return ["datapack"];
+        }
+        $serverType = (string) $info['version']['type'];
+        return match($serverType){
+            "paper" => ["paper", "spigot", "bukkit"],
+            "purpur" => ["purpur", "paper", "spigot", "bukkit"],
+            "waterfall" => ["waterfall", "bungeecord"],
+            default => [$serverType]
+        };
+    }
+    private static function versionSummary(array $version):array{
+        $file = null;
+        foreach(is_array($version['files'] ?? null) ? $version['files'] : [] as $candidate){
+            if(is_array($candidate) && ($file === null || ($candidate['primary'] ?? false) === true)){
+                $file = $candidate;
+            }
+        }
+        return [
+            'id' => is_string($version['id'] ?? null) ? $version['id'] : null,
+            'number' => is_string($version['version_number'] ?? null) ? $version['version_number'] : null,
+            'type' => in_array($version['version_type'] ?? null, ["release", "beta", "alpha"], true) ? $version['version_type'] : "release",
+            'date' => is_string($version['date_published'] ?? null) ? $version['date_published'] : null,
+            'file' => is_array($file) && is_string($file['filename'] ?? null) ? $file['filename'] : null
+        ];
+    }
+    /**
+     * Saves which Modrinth project and version a file is, in the json file next to it.
+     *
+     * @param string $linkedBy add (added from Modrinth), file (recognised by its hash) or search (linked by hand).
+     */
+    private static function writeContentLink(string $path, string $projectId, ?string $versionId, string $linkedBy):bool{
+        return json::writeFile($path . ".json", ["custom" => false, "projectId" => $projectId, "versionId" => $versionId, "linkedBy" => $linkedBy], true);
+    }
+    /**
+     * A file's SHA-1, remembered while it hasn't changed.
+     */
+    private static function cachedSha1(string $path):?string{
+        static $cache = [];
+        $stat = @stat($path);
+        if(!is_array($stat)){
+            return null;
+        }
+        $key = $stat['size'] . ":" . $stat['mtime'];
+        if(($cache[$path]['key'] ?? null) !== $key){
+            $hash = @sha1_file($path);
+            if(!is_string($hash)){
+                return null;
+            }
+            $cache[$path] = ['key' => $key, 'hash' => $hash];
+        }
+        return $cache[$path]['hash'];
+    }
+    /**
+     * A server's state, from this process's server manager when this is it, or by asking it.
+     */
+    private static function contentServerState(string $id):string{
+        foreach(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame){
+            if(($frame['class'] ?? null) === "communicator_server"){
+                return (string) (self::$serverStats[$id]['state'] ?? "stopped");
+            }
+        }
+        return self::serverStatus($id);
     }
     /**
      * Lists the content installed in the server.

@@ -35,6 +35,13 @@ Deleting a server also clears what the server manager remembered about it (its c
 
 The manager's **queueUpdate** action (the website's Update page uses it) does this in the background: a running server is stopped (players are warned for 10 seconds) and started again afterwards, and it can be backed up first as a backup by hand. Jar types are then updated straight away. Installer types are updated by a separate PHP-CLI process (updateWorker), as installers take minutes, so the server manager carries on meanwhile and the server's state is "updating". What that process is installing, and how it went, is in [servers folder]/updating/[id].json, with its output in [id].log next to it. While it runs the server can't be started, backed up, restored, moved or deleted, even if the server manager is restarted meanwhile (for up to an hour).
 
+# Mods, plugins and datapacks
+Content added from Modrinth (**addModrinthContentToServer**) has a json file next to it saying which Modrinth project and version it is (projectId, versionId, and linkedBy: add, file or search).
+- **contentUpdates(id, type)**: for mods, plugins or datapacks, finds which have newer versions on Modrinth for the server's loader and Minecraft version. Files added by hand that are on Modrinth are recognised by their SHA-1 and get a json file (linkedBy file). A newer version is one at least as stable: a release is only updated to a release, a beta to a release or beta. Returns ['success', 'error', 'files' => file name => ['projectId', 'title', 'linkedBy', 'installed', 'latest', 'update']].
+- **updateContent(id, type, fileNames)**: replaces files with their newest versions, adding anything they now need that isn't there (projects that are there are left as they are). The server has to be stopped. Returns ['success', 'error', 'results' => file name => ['success', 'error', 'file', 'added']].
+- **linkContent(id, type, fileName, projectId)**: links a file added by hand to a Modrinth project (linkedBy search), working out its version from its file name if the project has a file of that name. **unlinkContent(id, type, fileName)** undoes it.
+Paper and Purpur also use plugins made for Spigot and Bukkit, and Waterfall those for BungeeCord.
+
 # Backups
 Backups are RAR archives of the whole server folder, saved in the backups folder as [server id]/[backup name].rar, the server's mcserversInfo.json is inside the archive.
 A running server is stopped for a backup (so the backup is complete), and started again afterwards. Backups are done one at a time.
