@@ -1,6 +1,6 @@
 {
     "id": "mcservers",
-    "version": "1.40.1",
+    "version": "1.41.0",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
@@ -34,7 +34,7 @@
         },
         {
             "id": "modrinth_api",
-            "min": "1.4.1"
+            "min": "1.4.2"
         },
         {
             "id": "neoforge_installer",
@@ -68,5 +68,5 @@
         "ubuntu"
     ],
     "architectures": [],
-    "description": "Added mod updating"
+    "description": "Plugin, mod and datapack lists no longer show folders, and Velocity and Waterfall plugins can be added and updated from Modrinth. Servers and proxies can show who is online, read from their own list command, and players can be kicked, sent to another of a proxy's servers or removed from the whitelist"
 }

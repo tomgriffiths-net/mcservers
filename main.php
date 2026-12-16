@@ -12,6 +12,10 @@ class mcservers{
     private static $backupResults = [];      // server id => how its last backup job went
     private static $lastAutoBackupCheck = 0;
     private static $pendingWhitelistSettings = [];
+    // Who is online, from the server's own list command, see manager_queryPlayers(). id => ['pending' => null|[...], 'result' => null|[...], 'skipBlankUntil' => float]
+    private static $playerQueries = [];
+    // backupState.json files as last read or written: path => ['stamp' => size and modified time, 'state' => array], see serverBackupState().
+    private static $backupStateCache = [];
     private const BACKUP_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
     private static $invalidBackupTimeWarned = [];
     private static $moveWorkerProcs = [];      // move token => the moveWorker process started for it
@@ -2369,7 +2373,12 @@ class mcservers{
             ],
             "updateContent" => [
                 "function" => "mcservers::nodeCall",
-                "args" => ["updateContent", "--0", "--1", "--2"]
+                "args" => ["updateContent", "--0", "--1", "--2", "--3"],
+                "defArgs" => [3 => false]
+            ],
+            "deleteContent" => [
+                "function" => "mcservers::nodeCall",
+                "args" => ["deleteContent", "--0", "--1", "--2"]
             ],
             "linkContent" => [
                 "function" => "mcservers::nodeCall",
@@ -2571,18 +2580,7 @@ class mcservers{
 
         //Update logs here so newoutput is in order, also done by the repeat so the console history is complete when nobody is watching
         if($action === "getStats" || $action === "thisIsNotAnAction"){
-            //Read log file for console
-            $logFile = self::joinPath($serverDir, "logs", "latest.log");
-            if(is_file($logFile)){
-                $newLines = implode("\n", self::manager_readNewLogLines($logFile));
-                if(!empty($newLines)){
-                    $serverStats['newoutput'] .= $newLines . "\n";
-                }
-            }
-            else{
-                // A log that appears later, such as on a new server's first start, is read from its first line.
-                self::manager_readNewLogLines($logFile, true);
-            }
+            self::manager_readConsoleLog($id, $serverDir);
         }
 
         //Get process status
@@ -3137,6 +3135,98 @@ class mcservers{
             }
             return $result;
         }
+        elseif($action === "players"){
+            // Who is online, see manager_queryPlayers(), with whether each is on the server's whitelist.
+            $type = (string) ($serverInfo['version']['type'] ?? "");
+            $isProxy = in_array($type, self::PROXY_TYPES, true);
+            $whitelist = self::whitelistInfo($id);
+            $result = [
+                'success' => true,
+                'error' => "",
+                'state' => $serverStats['state'],
+                'proxy' => $isProxy,
+                'canKick' => !$isProxy,
+                'canSend' => $isProxy,
+                'online' => 0,
+                'max' => null,
+                'players' => [],
+                'servers' => [],
+                'whitelist' => is_array($whitelist) ? ['kind' => $whitelist['kind'], 'enabled' => $whitelist['enabled']] : null
+            ];
+            if($serverStats['state'] !== "online"){
+                return $result;
+            }
+            $answer = self::manager_queryPlayers($id, $serverDir, $isProxy);
+            if(is_string($answer)){
+                $result['success'] = false;
+                $result['error'] = $answer;
+                return $result;
+            }
+            $onList = [];
+            foreach(is_array($whitelist) ? $whitelist['players'] : [] as $entry){
+                $onList[strtolower($entry['name'])] = $entry['uuid'];
+                $onList[$entry['uuid']] = $entry['uuid'];
+            }
+            foreach($answer['players'] as $player){
+                // By UUID, or by name for servers behind a proxy, which see made-up offline UUIDs.
+                $listed = $onList[$player['uuid'] ?? ""] ?? $onList[strtolower($player['name'])] ?? null;
+                $player['whitelisted'] = is_array($whitelist) ? $listed !== null : null;
+                $player['whitelistUuid'] = $listed;
+                $result['players'][] = $player;
+            }
+            usort($result['players'], fn($a, $b) => strcasecmp((string) $a['server'], (string) $b['server']) ?: strcasecmp($a['name'], $b['name']));
+            $result['online'] = $answer['online'];
+            $result['max'] = $answer['max'];
+            if($isProxy){
+                // Servers players can be sent to: Velocity's "glist all" leaves out empty ones, its velocity.toml has them all.
+                $routes = $type === "velocity" ? self::proxyRoutes($id) : false;
+                $servers = array_merge(is_array($routes) ? array_keys($routes['servers']) : [], $answer['servers']);
+                $result['servers'] = array_values(array_unique(array_map('strval', $servers)));
+            }
+            $result['time'] = date("H:i:s", (int) $answer['time']);
+            return $result;
+        }
+        elseif($action === "kickPlayer" || $action === "sendPlayer"){
+            // Kicking a player off a server, or sending a proxy's player to another of its servers. extra: ['name', 'reason'] or ['name', 'server']
+            $isProxy = in_array((string) ($serverInfo['version']['type'] ?? ""), self::PROXY_TYPES, true);
+            $name = is_array($extra) && is_string($extra['name'] ?? null) ? $extra['name'] : "";
+            if(!self::commandSafeName($name, 32)){
+                return ['success' => false, 'error' => "That isn't a player name"];
+            }
+            if($serverStats['state'] !== "online"){
+                return ['success' => false, 'error' => "The server isn't running"];
+            }
+            if($action === "kickPlayer"){
+                if($isProxy){
+                    return ['success' => false, 'error' => "Proxies have no kick command"];
+                }
+                // One line, so nothing more can be added to the command.
+                $reason = trim(preg_replace('/[\x00-\x1F\x7F]+/', " ", is_string($extra['reason'] ?? null) ? $extra['reason'] : "") ?? "");
+                $reason = preg_match('/^.{0,200}/su', $reason, $match) === 1 ? $match[0] : "";
+                $command = "kick " . $name . ($reason !== "" ? " " . $reason : "");
+                $done = "Kicked " . $name . " from the website";
+            }
+            else{
+                $server = is_string($extra['server'] ?? null) ? $extra['server'] : "";
+                if(!$isProxy){
+                    return ['success' => false, 'error' => "Only proxies can send players to another server"];
+                }
+                if(!self::commandSafeName($server, 64)){
+                    return ['success' => false, 'error' => "That isn't one of the proxy's servers"];
+                }
+                $command = "send " . $name . " " . $server;
+                $done = "Sent " . $name . " to " . $server . " from the website";
+            }
+            if(!self::manager_sendCommandToServer($id, $command)){
+                return ['success' => false, 'error' => "The server's console couldn't be written to"];
+            }
+            $serverStats['newoutput'] .= self::manager_message(1, $done, $id);
+            // The next list is asked for again rather than reusing one from before.
+            if(is_array(self::$playerQueries[$id]['result'] ?? null)){
+                self::$playerQueries[$id]['result']['time'] = 0.0;
+            }
+            return ['success' => true, 'error' => ""];
+        }
         elseif($action === "whitelistSet"){
             if(!is_array($extra)){
                 return [
@@ -3468,6 +3558,198 @@ class mcservers{
             self::$serverStats[$id]['lastPingResult'] = network::ping("127.0.0.1", $port, 0.100);
         }
     }
+    /**
+     * Reads the lines added to a server's log into its console, apart from the answers to mcservers' own list commands (see manager_queryPlayers()).
+     */
+    private static function manager_readConsoleLog(string $id, string $serverDir):void{
+        $logFile = self::joinPath($serverDir, "logs", "latest.log");
+        if(!is_file($logFile)){
+            // A log that appears later, such as on a new server's first start, is read from its first line.
+            self::manager_readNewLogLines($logFile, true);
+            return;
+        }
+        $lines = self::manager_takePlayerLines($id, self::manager_readNewLogLines($logFile));
+        if($lines !== []){
+            self::$serverStats[$id]['newoutput'] .= implode("\n", $lines) . "\n";
+        }
+    }
+    /**
+     * A console line's message without the time, thread and logger in front of it, and without colours.
+     * Vanilla: "[12:00:00] [Server thread/INFO]: msg", Forge: "[16Dec2026 12:00:00.000] [Server thread/INFO] [minecraft/DedicatedServer]: msg",
+     * Paper and Velocity: "[12:00:00 INFO]: msg". A line with none of that (the rest of a message with more than one line) is given as it is.
+     */
+    private static function consoleMessage(string $line):string{
+        $line = preg_replace('/\x1b\[[0-9;]*[A-Za-z]|\x{00A7}[0-9A-FK-ORXa-fk-orx]/u', "", $line) ?? $line;
+        $line = rtrim($line, "\r\n");
+        return preg_match('/^\[[^\]]*\](?: \[[^\]]*\])*: (.*)$/s', $line, $match) === 1 ? $match[1] : $line;
+    }
+    /**
+     * Takes the answer to a list command mcservers sent out of a server's new console lines, and keeps who is online from it.
+     * Only while an answer is expected, so lines like it at other times (someone typing "list" in the console) are still shown.
+     *
+     * @return array The lines left for the console.
+     */
+    private static function manager_takePlayerLines(string $id, array $lines):array{
+        $query = &self::$playerQueries[$id];
+        if(!is_array($query)){
+            $query = ['pending' => null, 'result' => null, 'skipBlankUntil' => 0.0];
+        }
+        $now = microtime(true);
+        if(is_array($query['pending']) && $now - $query['pending']['sent'] > 10){
+            $query['pending'] = null;
+        }
+        if($query['pending'] === null && $query['skipBlankUntil'] < $now){
+            return $lines;
+        }
+
+        $left = [];
+        foreach($lines as $line){
+            $message = self::consoleMessage((string) $line);
+            $pending = &$query['pending'];
+            // Some mods and plugins log the answer with a label in front, e.g. "System chat: There are 1 of a max of 20 players online: Tom".
+            // Only a short plain label, never player chat ("<Tom> There are..."), and the same label on an old server's line of names.
+            $label = "";
+            if(preg_match('/^([A-Za-z][A-Za-z0-9 _-]{0,39}): (?=There (?:are|is) |\[[^\]]+\] \(\d+\)|\d+ players? (?:is|are) currently|Total players online)/', $message, $match) === 1){
+                $label = $match[0];
+                $message = substr($message, strlen($label));
+            }
+            elseif(is_array($pending) && $pending['awaitNames'] && $pending['label'] !== "" && str_starts_with($message, $pending['label'])){
+                $message = substr($message, strlen($pending['label']));
+            }
+            if($pending === null){
+                // The empty second line of an old server's answer when nobody is online.
+                if($query['skipBlankUntil'] >= $now && trim($message) === ""){
+                    $query['skipBlankUntil'] = 0.0;
+                    continue;
+                }
+                $left[] = $line;
+                continue;
+            }
+            $done = false;
+            if($pending['kind'] === "list"){
+                if($pending['awaitNames']){
+                    // Old servers (1.12 and older, and Bukkit's list) put the names on the line after the count.
+                    $pending['players'] = self::parsePlayerNames($message);
+                    $done = true;
+                }
+                elseif(preg_match('/^There (?:are|is) (\d+) (?:of a max of|out of maximum) (\d+) players? online\.?:?\s?(.*)$/', $message, $match) === 1){
+                    $pending['online'] = (int) $match[1];
+                    $pending['max'] = (int) $match[2];
+                    $pending['players'] = self::parsePlayerNames($match[3]);
+                    $done = true;
+                }
+                elseif(preg_match('/^There (?:are|is) (\d+)\/(\d+) players? online:?\s*$/', $message, $match) === 1){
+                    $pending['online'] = (int) $match[1];
+                    $pending['max'] = (int) $match[2];
+                    if($pending['online'] === 0){
+                        $query['skipBlankUntil'] = $now + 3;
+                        $done = true;
+                    }
+                    else{
+                        $pending['awaitNames'] = true;
+                        $pending['label'] = $label;
+                    }
+                }
+                else{
+                    $left[] = $line;
+                    continue;
+                }
+            }
+            else{
+                // Velocity's "glist all" and BungeeCord/Waterfall's "glist all": a line for each server, then the total.
+                if(preg_match('/^\[([^\]]+)\] \((\d+)\): ?(.*)$/', $message, $match) === 1){
+                    $pending['servers'][] = $match[1];
+                    foreach(self::parsePlayerNames($match[3]) as $player){
+                        $player['server'] = $match[1];
+                        $pending['players'][] = $player;
+                    }
+                }
+                elseif(preg_match('/^(\d+) players? (?:is|are) currently connected to the proxy\.?$/', $message, $match) === 1
+                    || preg_match('/^Total players online: (\d+)$/', $message, $match) === 1){
+                    $pending['online'] = (int) $match[1];
+                    $done = true;
+                }
+                else{
+                    $left[] = $line;
+                    continue;
+                }
+            }
+            if($done){
+                $query['result'] = [
+                    'time' => $now,
+                    'online' => $pending['online'] ?? count($pending['players']),
+                    'max' => $pending['max'],
+                    'players' => $pending['players'],
+                    'servers' => $pending['servers']
+                ];
+                $query['pending'] = null;
+            }
+            unset($pending);
+        }
+        return $left;
+    }
+    /**
+     * The players in a list command's answer: "Tom, Bob" or, from "list uuids", "Tom (069a79f4-44e9-4726-a5be-fca90e38aaf5), Bob (...)".
+     *
+     * @return array A list of ['name', 'uuid' (null if not given)].
+     */
+    private static function parsePlayerNames(string $text):array{
+        $players = [];
+        foreach(explode(",", $text) as $part){
+            $part = trim($part);
+            if($part === ""){
+                continue;
+            }
+            $uuid = null;
+            if(preg_match('/^(.*?)\s*\(([0-9a-fA-F-]{32,36})\)$/', $part, $match) === 1){
+                $part = $match[1];
+                $uuid = self::normalUuid($match[2]);
+            }
+            $players[] = ['name' => $part, 'uuid' => $uuid, 'server' => null];
+        }
+        return $players;
+    }
+    /**
+     * Asks a running server who is online with its own list command ("list uuids", or "glist all" on a proxy), and reads the answer from its log.
+     * Waits up to 2 seconds for it, an answer from the last 2 seconds is used again (the page asking every few seconds in two browser tabs).
+     *
+     * @return array|string The result (see manager_takePlayerLines()), or why there isn't one.
+     */
+    private static function manager_queryPlayers(string $id, string $serverDir, bool $isProxy):array|string{
+        $query = &self::$playerQueries[$id];
+        if(!is_array($query)){
+            $query = ['pending' => null, 'result' => null, 'skipBlankUntil' => 0.0];
+        }
+        $now = microtime(true);
+        if($query['pending'] === null && is_array($query['result']) && $now - $query['result']['time'] < 2){
+            return $query['result'];
+        }
+        // The lines so far go to the console first, so an old answer isn't taken for the new one.
+        self::manager_readConsoleLog($id, $serverDir);
+        if($query['pending'] === null || $now - $query['pending']['sent'] > 5){
+            $command = $isProxy ? "glist all" : "list uuids";
+            if(!self::manager_sendCommandToServer($id, $command)){
+                return "The server's console couldn't be written to";
+            }
+            $query['pending'] = ['sent' => $now, 'kind' => $isProxy ? "glist" : "list", 'awaitNames' => false, 'label' => "", 'online' => null, 'max' => null, 'players' => [], 'servers' => []];
+        }
+        $sent = $query['pending']['sent'];
+        $until = microtime(true) + 2;
+        while(microtime(true) < $until){
+            usleep(50000);
+            self::manager_readConsoleLog($id, $serverDir);
+            if(is_array($query['result']) && $query['result']['time'] >= $sent){
+                return $query['result'];
+            }
+        }
+        return "The server didn't answer its list command in time";
+    }
+    /**
+     * Whether a name can be put in a console command: a player name (Bedrock players through Floodgate start with a . or *) or a proxy's server name.
+     */
+    private static function commandSafeName(string $name, int $max):bool{
+        return preg_match('/^[A-Za-z0-9_.*\-]{1,' . $max . '}$/', $name) === 1;
+    }
     private static function manager_sendCommandToServer(string $id, string $command):bool{
         if(empty($command) || !self::validateId($id, true) || !isset(self::$localServerStats[$id])){
             return false;
@@ -3727,6 +4009,7 @@ class mcservers{
         'updateContent' => ['updateContent', 'id'],
         'linkContent' => ['linkContent', 'id'],
         'unlinkContent' => ['unlinkContent', 'id'],
+        'deleteContent' => ['deleteContent', 'id'],
         'addModrinthContentToServer' => ['addModrinthContentToServer', 'id'],
         // Only ever run on the PC asked, used by the main PC to talk to nodes.
         'nodeHello' => ['nodeHello', 'local'],
@@ -3749,7 +4032,7 @@ class mcservers{
     // Manager actions of proxies, which the main PC coordinates when the proxy and its servers can be on different PCs, see nodeProxy().
     private const NODE_PROXY_ACTIONS = ['proxyRoutes', 'proxySaveRoutes', 'proxyChecks', 'proxyFix'];
     // Actions that can take a long time on a node, such as downloading a server.
-    private const NODE_SLOW_ACTIONS = ['createServer', 'updateServer', 'deleteServer', 'deleteServerResult', 'addModrinthContentToServer', 'contentUpdates', 'updateContent', 'linkContent'];
+    private const NODE_SLOW_ACTIONS = ['createServer', 'updateServer', 'deleteServer', 'deleteServerResult', 'addModrinthContentToServer', 'contentUpdates', 'updateContent', 'linkContent', 'deleteContent'];
 
     /**
      * Runs a communicator action here or on the node that has the server. See NODE_ROUTES.
@@ -4858,6 +5141,7 @@ class mcservers{
      */
     private const MOVE_LOCK_FILE = "mcservers-moving.json";
     private const UPDATE_TIMEOUT_SECONDS = 3600;
+    private const PROXY_TYPES = ["velocity", "waterfall", "bungeecord"]; // Server types whose version isn't a Minecraft version
     // Each request has a cost of its own (on Windows around 12 ms between two PCs), so pieces are 8 MB, which a request takes several of when
     // they are small files. communicator before 1.10.1 copies what is left of a message for every 8 KB it sends, which gets slow for messages
     // of several MB, and mcservers before 1.37.0 takes pieces of up to 1 MB, so with either on the other PC pieces are 1 MB.
@@ -8051,10 +8335,26 @@ class mcservers{
             return [];
         }
         $file = self::joinPath($folder, "backupState.json");
-        if(is_file($file)){
-            $state = json_decode((string) @file_get_contents($file), true);
-            return is_array($state) ? $state : [];
+        // The automatic backup check asks every 30 seconds for every server, so the file is only opened again when it has changed:
+        // opening a file in OneDrive every 30 seconds is something OneDrive notices, and a read OneDrive gets in the way of isn't taken as an empty state.
+        clearstatcache(true, $file);
+        $stamp = self::backupStateStamp($file);
+        if($stamp !== null){
+            $cached = self::$backupStateCache[$file] ?? null;
+            if(is_array($cached) && $cached['stamp'] === $stamp){
+                return $cached['state'];
+            }
+            $contents = @file_get_contents($file);
+            if($contents === false){
+                // Not readable just now: what was read before, or nothing until it can be (setAutoBackupState() doesn't write over it meanwhile).
+                return is_array($cached) ? $cached['state'] : [];
+            }
+            $state = json_decode($contents, true);
+            $state = is_array($state) ? $state : [];
+            self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state];
+            return $state;
         }
+        unset(self::$backupStateCache[$file]);
         $state = [];
         $old = json_decode((string) @file_get_contents(self::joinPath(dirname($folder), "autoBackups.json")), true);
         if(is_array($old[$id] ?? null)){
@@ -8097,15 +8397,35 @@ class mcservers{
         if($folder === null){
             return;
         }
+        $file = self::joinPath($folder, "backupState.json");
         $state = self::serverBackupState($id);
         if(array_key_exists($key, $state) && $state[$key] === $value){
             return;
         }
+        // A file that is there but couldn't be read isn't written over with only this value, it is tried again next time.
+        if(is_file($file) && !isset(self::$backupStateCache[$file])){
+            mklog(2, "Couldn't read " . $file . ", the backup state of server " . $id . " is saved once it can be");
+            return;
+        }
         $state[$key] = $value;
         self::$lastFileError = null;
-        if(!self::ensureDir($folder) || !self::writeFileSafely(self::joinPath($folder, "backupState.json"), (string) json_encode($state, JSON_PRETTY_PRINT))){
+        if(!self::ensureDir($folder) || !self::writeFileSafely($file, (string) json_encode($state, JSON_PRETTY_PRINT))){
             mklog(2, "Failed to save the backup state of server " . $id . ": " . (self::$lastFileError ?? "unknown error"));
+            unset(self::$backupStateCache[$file]);
+            return;
         }
+        clearstatcache(true, $file);
+        $stamp = self::backupStateStamp($file);
+        if($stamp !== null){
+            self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state];
+        }
+    }
+    /**
+     * A file's size, times and inode (a file replaced by writeFileSafely() is a new one), read without opening it, or null if it isn't there.
+     */
+    private static function backupStateStamp(string $file):?string{
+        $stat = @stat($file);
+        return is_array($stat) && is_file($file) ? implode(":", [$stat['size'], $stat['mtime'], $stat['ctime'], $stat['ino']]) : null;
     }
     /**
      * Queues the automatic backups that are due. The first time a server is seen nothing is due, its first backup is at its next backup time.
@@ -9531,11 +9851,12 @@ class mcservers{
             default => $info['version']['type']
         };
 
-        $results = modrinth_api::downloadFile($projectId, $versionId, $info['version']['version'], $loader);
+        $results = modrinth_api::downloadFile($projectId, $versionId, self::contentGameVersion($info), $loader);
 
         if(!is_array($results) || empty($results)){
             return "Failed.\nNo results returned or dependency incompatible with server.";
         }
+        $results = self::fitContentTypes($results, $info, $type);
 
         //Pre go through and check if types are compatible
         foreach($results as $result){
@@ -9600,13 +9921,15 @@ class mcservers{
      * Files added by hand that are on Modrinth are recognised by their hash, and linked to their Modrinth project from then on (the json
      * file next to them). Files linked to a project with linkContent() are checked too, but which version they are can't always be told.
      * A newer version is one of the same kind or more stable: a release is only updated to a release, a beta to a release or beta.
+     * A newer version that is less stable than that is given as 'newer', for projects that have moved on to betas or alphas.
      *
      * @param string $id The server's id.
      * @param string $type mod, plugin or datapack.
      * @return array ['success' => bool, 'error', 'files' => file name => ['projectId' (or null if it isn't linked to Modrinth), 'title',
      * 'linkedBy' (add: added from Modrinth, file: recognised by its hash, search: linked by hand, or null), 'installed' (['id', 'number',
      * 'type'], or null if not known), 'latest' (['id', 'number', 'type', 'date', 'file'], or null if there is none for this server),
-     * 'update' (whether latest is newer than what is installed)]].
+     * 'update' (whether latest is newer than what is installed), 'newer' (['id', 'number', 'type', 'date', 'file'] of a newer version that is less
+     * stable than the installed one, and newer than latest, or null)]].
      */
     public static function contentUpdates(string $id, string $type):array{
         $fail = fn(string $error) => ['success' => false, 'error' => $error, 'files' => []];
@@ -9622,7 +9945,7 @@ class mcservers{
             return $fail("The server's " . $type . "s couldn't be listed");
         }
         $loaders = self::contentLoaders($info, $type);
-        $gameVersion = (string) $info['version']['version'];
+        $gameVersion = self::contentGameVersion($info);
 
         $hashes = [];
         foreach($files as $name => $path){
@@ -9642,7 +9965,7 @@ class mcservers{
             $side = is_file($path . ".json") ? json_decode((string) @file_get_contents($path . ".json"), true) : null;
             $side = is_array($side) ? $side : null;
             $version = isset($hashes[$name]) && is_array($byHash[$hashes[$name]] ?? null) ? $byHash[$hashes[$name]] : null;
-            $entry = ['projectId' => null, 'title' => null, 'linkedBy' => null, 'installed' => null, 'latest' => null, 'update' => false];
+            $entry = ['projectId' => null, 'title' => null, 'linkedBy' => null, 'installed' => null, 'latest' => null, 'update' => false, 'newer' => null];
 
             if($version !== null && is_string($version['project_id'] ?? null)){
                 // The file itself is on Modrinth, which says exactly what it is.
@@ -9676,11 +9999,12 @@ class mcservers{
         }
         $allowed = ['release' => ["release"], 'beta' => ["release", "beta"], 'alpha' => ["release", "beta", "alpha"]];
         $latestByHash = [];
+        $newestByHash = [];
         foreach($groups as $kind => $groupHashes){
             if($groupHashes === []){
                 continue;
             }
-            $latest = modrinth_api::latestVersionsFromHashes($groupHashes, $loaders, [$gameVersion], $allowed[$kind] ?? ["release"]);
+            $latest = modrinth_api::latestVersionsFromHashes($groupHashes, $loaders, $gameVersion === false ? [] : [$gameVersion], $allowed[$kind] ?? ["release"]);
             if(is_array($latest)){
                 $latestByHash += $latest;
                 continue;
@@ -9694,6 +10018,31 @@ class mcservers{
                 $best = self::bestContentVersion($versions, $loaders, $allowed[$kind] ?? ["release"]);
                 if($best !== null){
                     $latestByHash[$hash] = $best;
+                }
+                if($kind !== "alpha"){
+                    $newest = self::bestContentVersion($versions, $loaders, ["release", "beta", "alpha"], true);
+                    if($newest !== null){
+                        $newestByHash[$hash] = $newest;
+                    }
+                }
+            }
+        }
+        // The newest version of any kind, for files whose installed version is a release or beta, so a project that only puts out betas or
+        // alphas now (Simple Voice Chat's Velocity plugin is all alphas after a beta) shows that there is something newer.
+        $stableHashes = array_values(array_diff(array_merge($groups['release'], $groups['beta']), array_keys($newestByHash)));
+        if($stableHashes !== []){
+            $newest = modrinth_api::latestVersionsFromHashes($stableHashes, $loaders, $gameVersion === false ? [] : [$gameVersion], ["release", "beta", "alpha"]);
+            foreach($stableHashes as $hash){
+                if(is_array($newest)){
+                    if(is_array($newest[$hash] ?? null)){
+                        $newestByHash[$hash] = $newest[$hash];
+                    }
+                    continue;
+                }
+                $versions = modrinth_api::listProjectVersions((string) $entries[$nameOfHash[$hash]]['projectId'], $gameVersion, false, false);
+                $best = is_array($versions) ? self::bestContentVersion($versions, $loaders, ["release", "beta", "alpha"], true) : null;
+                if($best !== null){
+                    $newestByHash[$hash] = $best;
                 }
             }
         }
@@ -9709,6 +10058,7 @@ class mcservers{
             $best = self::bestContentVersion(is_array($versions) ? $versions : [], $loaders, ["release", "beta", "alpha"]);
             if($best !== null){
                 $latestByHash["linked:" . $name] = $best;
+                $newestByHash["linked:" . $name] = self::bestContentVersion($versions, $loaders, ["release", "beta", "alpha"], true);
             }
         }
 
@@ -9718,14 +10068,23 @@ class mcservers{
                 continue;
             }
             $entry['title'] = is_array($titles) ? ($titles[$entry['projectId']]['title'] ?? null) : null;
-            $latest = $latestByHash[isset($searchLinked[$name]) ? "linked:" . $name : ($hashes[$name] ?? "")] ?? null;
-            if(!is_array($latest)){
-                continue;
-            }
-            $entry['latest'] = self::versionSummary($latest);
+            $key = isset($searchLinked[$name]) ? "linked:" . $name : ($hashes[$name] ?? "");
+            $latest = $latestByHash[$key] ?? null;
             $installed = $entry['installed'];
-            $entry['update'] = $installed === null
-                || ($installed['id'] !== $entry['latest']['id'] && ($installed['date'] === null || strcmp((string) $entry['latest']['date'], (string) $installed['date']) > 0));
+            if(is_array($latest)){
+                $entry['latest'] = self::versionSummary($latest);
+                $entry['update'] = $installed === null
+                    || ($installed['id'] !== $entry['latest']['id'] && ($installed['date'] === null || strcmp((string) $entry['latest']['date'], (string) $installed['date']) > 0));
+            }
+            $newest = $newestByHash[$key] ?? null;
+            if(is_array($newest)){
+                $newest = self::versionSummary($newest);
+                // Newer than both what is installed and what an update would install.
+                $after = max((string) ($installed['date'] ?? ""), (string) ($entry['latest']['date'] ?? ""));
+                if($newest['id'] !== ($installed['id'] ?? null) && $newest['id'] !== ($entry['latest']['id'] ?? null) && strcmp((string) $newest['date'], $after) > 0){
+                    $entry['newer'] = $newest;
+                }
+            }
         }
         unset($entry);
 
@@ -9737,9 +10096,11 @@ class mcservers{
      * server's files can't be replaced on Windows.
      *
      * @param array $fileNames The files to update.
+     * @param bool $newer Update to the newer, less stable, version contentUpdates() gives as 'newer' instead (e.g. an alpha in place of a beta).
+     * From then on the file is updated to versions as unstable as that one.
      * @return array ['success' => bool (all of them were updated), 'error', 'results' => file name => ['success', 'error', 'file' (the new file), 'added' (files it needed that were added)]].
      */
-    public static function updateContent(string $id, string $type, array $fileNames):array{
+    public static function updateContent(string $id, string $type, array $fileNames, bool $newer=false):array{
         $fail = fn(string $error) => ['success' => false, 'error' => $error, 'results' => []];
         $state = self::contentServerState($id);
         if($state !== "stopped"){
@@ -9761,11 +10122,12 @@ class mcservers{
                 $results[$fileName] = ['success' => false, 'error' => "It isn't there", 'file' => null, 'added' => []];
                 continue;
             }
-            if(!$entry['update'] || $entry['latest'] === null){
+            $target = $newer ? ($entry['newer'] ?? null) : ($entry['update'] ? $entry['latest'] : null);
+            if(!is_array($target)){
                 $results[$fileName] = ['success' => false, 'error' => "There is no newer version", 'file' => null, 'added' => []];
                 continue;
             }
-            $results[$fileName] = self::replaceContent($id, $type, $files[$fileName], (string) $entry['projectId'], (string) $entry['latest']['id'], (string) $info['version']['version'], $loaders[0]);
+            $results[$fileName] = self::replaceContent($id, $type, $files[$fileName], (string) $entry['projectId'], (string) $target['id'], self::contentGameVersion($info), $loaders[0]);
         }
         $failed = array_filter($results, fn($result) => !$result['success']);
         return ['success' => $failed === [], 'error' => $failed === [] ? "" : count($failed) . " couldn't be updated", 'results' => $results];
@@ -9818,9 +10180,55 @@ class mcservers{
         return ['success' => true, 'error' => ""];
     }
     /**
+     * Deletes one of a server's mods, plugins or datapacks, and the json file next to it. Datapacks that are folders are deleted with
+     * everything in them. The server has to be stopped, as a running server's files can't be deleted on Windows.
+     *
+     * @return array ['success' => bool, 'error'].
+     */
+    public static function deleteContent(string $id, string $type, string $fileName):array{
+        $fail = fn(string $error) => ['success' => false, 'error' => $error];
+        if(!self::validateId($id, false)){
+            return $fail("Server " . $id . " doesn't exist");
+        }
+        if(!in_array($type, ["mod", "plugin", "datapack"], true)){
+            return $fail("Only mods, plugins and datapacks can be deleted here");
+        }
+        $destination = self::getTypeDestination($id, $type, "*");
+        if(!is_string($destination) || $destination === "server.properties"){
+            return $fail("The server's " . $type . "s couldn't be found");
+        }
+        // Only a name listContents() lists: no folders apart from datapacks, and nothing outside the folder.
+        $path = null;
+        foreach(glob($destination) ?: [] as $candidate){
+            if(basename($candidate) === $fileName && !is_link($candidate)
+                && (is_file($candidate) || ($type === "datapack" && is_dir($candidate) && is_file(self::joinPath($candidate, "pack.mcmeta"))))){
+                $path = $candidate;
+                break;
+            }
+        }
+        if($path === null || str_ends_with($fileName, ".json") && file_exists(substr($path, 0, -5))){
+            return $fail($fileName . " isn't one of the server's " . $type . "s");
+        }
+        if(self::contentServerState($id) !== "stopped"){
+            return $fail("Stop the server to delete its " . $type . "s");
+        }
+        if(self::updateLockInfo($id) !== null){
+            return $fail("The server is being updated");
+        }
+        $gone = is_dir($path) ? self::deleteSome($path, 60) === true : @unlink($path);
+        if(!$gone){
+            return $fail($fileName . " couldn't be deleted" . (is_dir($path) ? ", some of it may be gone" : ", it may be open in another program"));
+        }
+        if(is_file($path . ".json")){
+            @unlink($path . ".json");
+        }
+        mklog(1, "Deleted the " . $type . " " . $fileName . " of server " . $id);
+        return ['success' => true, 'error' => ""];
+    }
+    /**
      * Puts a Modrinth version in place of a file, see updateContent().
      */
-    private static function replaceContent(string $id, string $type, string $oldPath, string $projectId, string $versionId, string $gameVersion, string $loader):array{
+    private static function replaceContent(string $id, string $type, string $oldPath, string $projectId, string $versionId, string|false $gameVersion, string $loader):array{
         $result = ['success' => false, 'error' => "", 'file' => null, 'added' => []];
         $downloads = modrinth_api::downloadFile($projectId, $versionId, $gameVersion, $loader);
         if(!is_array($downloads) || $downloads === []){
@@ -9828,6 +10236,7 @@ class mcservers{
             return $result;
         }
         $info = self::serverInfo($id);
+        $downloads = self::fitContentTypes($downloads, $info, $type);
         foreach($downloads as $download){
             if(($info['abilities'][$download['type'] . 's'] ?? false) !== true){
                 $result['error'] = "The new version needs a " . $download['type'] . ", which this server can't have";
@@ -9886,16 +10295,16 @@ class mcservers{
     }
     /**
      * The version to update to from a project's versions: the newest release for the loaders, or the newest beta or alpha if there is
-     * none (of the types allowed).
+     * none (of the types allowed). With $newest, just the newest of the types allowed.
      */
-    private static function bestContentVersion(array $versions, array $loaders, array $types):?array{
+    private static function bestContentVersion(array $versions, array $loaders, array $types, bool $newest=false):?array{
         $best = null;
         $bestRank = 0;
         foreach($versions as $candidate){
             if(!is_array($candidate) || array_intersect($loaders, (array) ($candidate['loaders'] ?? [])) === [] || !in_array($candidate['version_type'] ?? "release", $types, true)){
                 continue;
             }
-            $rank = ['release' => 3, 'beta' => 2, 'alpha' => 1][$candidate['version_type'] ?? "release"] ?? 1;
+            $rank = $newest ? 1 : (['release' => 3, 'beta' => 2, 'alpha' => 1][$candidate['version_type'] ?? "release"] ?? 1);
             if($best === null || $rank > $bestRank || ($rank === $bestRank && strcmp((string) ($candidate['date_published'] ?? ""), (string) ($best['date_published'] ?? "")) > 0)){
                 $best = $candidate;
                 $bestRank = $rank;
@@ -9920,6 +10329,35 @@ class mcservers{
         }
         ksort($files, SORT_NATURAL | SORT_FLAG_CASE);
         return $files;
+    }
+    /**
+     * Picks what each downloaded file is for this server, for versions that are more than one type (e.g. a mod and a Velocity plugin):
+     * the type asked for for the first file, then the first of each file's types the server can have (modrinth_api 1.4.2's 'types').
+     */
+    private static function fitContentTypes(array $downloads, array $info, string $mainType):array{
+        foreach($downloads as $index => $download){
+            $types = is_array($download['types'] ?? null) ? $download['types'] : [$download['type']];
+            if($index === array_key_first($downloads) && in_array($mainType, $types, true)){
+                $downloads[$index]['type'] = $mainType;
+                continue;
+            }
+            foreach($types as $candidate){
+                if(($info['abilities'][$candidate . 's'] ?? false) === true){
+                    $downloads[$index]['type'] = $candidate;
+                    break;
+                }
+            }
+        }
+        return $downloads;
+    }
+    /**
+     * The Minecraft version to look for a server's mods, plugins and datapacks on Modrinth with, or false for any. Proxies (Velocity,
+     * Waterfall) have their own version, while their plugins on Modrinth list the Minecraft versions they let players join with, so
+     * their plugins are found by loader alone.
+     */
+    public static function contentGameVersion(array $info):string|false{
+        $type = (string) ($info['version']['type'] ?? "");
+        return in_array($type, self::PROXY_TYPES, true) ? false : (string) ($info['version']['version'] ?? "");
     }
     /**
      * The Modrinth loaders content for a server can be made for.
@@ -10030,10 +10468,14 @@ class mcservers{
             }
         }
         else{
-            $contentFiles = glob($destination);
+            $contentFiles = glob($destination) ?: [];
             foreach($contentFiles as $contentFile){
-                // Skip the attribution files saved next to content added from Modrinth.
+                // Skip the attribution files saved next to content added from Modrinth, and folders (such as a plugin's config folder)
+                // apart from datapacks that are folders.
                 if(str_ends_with($contentFile, ".json") && file_exists(substr($contentFile, 0, -5))){
+                    continue;
+                }
+                if(is_dir($contentFile) && !($type === "datapack" && is_file(self::joinPath($contentFile, "pack.mcmeta")))){
                     continue;
                 }
                 $arrayFileNameKey = basename($contentFile);

@@ -35,12 +35,24 @@ Deleting a server also clears what the server manager remembered about it (its c
 
 The manager's **queueUpdate** action (the website's Update page uses it) does this in the background: a running server is stopped (players are warned for 10 seconds) and started again afterwards, and it can be backed up first as a backup by hand. Jar types are then updated straight away. Installer types are updated by a separate PHP-CLI process (updateWorker), as installers take minutes, so the server manager carries on meanwhile and the server's state is "updating". What that process is installing, and how it went, is in [servers folder]/updating/[id].json, with its output in [id].log next to it. While it runs the server can't be started, backed up, restored, moved or deleted, even if the server manager is restarted meanwhile (for up to an hour).
 
+# Players online
+The players manager action (see manage) asks a running server who is online with its own console command, and reads the answer from its log, so it needs no RCON client:
+"list uuids" on Minecraft servers (any type; old ones that put the names on a second line, and Bukkit's list, are read too), and "glist all" on Velocity and Waterfall,
+which gives each player's server. The answer is kept out of the console, and only asked for when something wants it (the website's Players page, every 5 seconds while it is open).
+An answer from the last 2 seconds is used again, and the action waits up to 2 seconds for a new one.
+- **players**: returns ['success', 'error', 'state', 'proxy', 'canKick', 'canSend', 'online', 'max' (null for proxies), 'players' => a list of ['name', 'uuid' (null if the server doesn't give it), 'server' (proxies), 'whitelisted' (null if the server has no whitelist mcservers manages), 'whitelistUuid' (the UUID it is on the whitelist with, matched by name if the server sees an offline UUID)], 'servers' (proxies: the servers players can be sent to), 'whitelist' => ['kind', 'enabled'] or null, 'time'].
+- **kickPlayer** (extra ['name', 'reason']): kicks a player off a Minecraft server. Proxies have no kick command.
+- **sendPlayer** (extra ['name', 'server']): sends a proxy's player to another of its servers ("send").
+- Removing a player from the whitelist is whitelistSet with ['remove' => [their whitelistUuid]].
+
 # Mods, plugins and datapacks
 Content added from Modrinth (**addModrinthContentToServer**) has a json file next to it saying which Modrinth project and version it is (projectId, versionId, and linkedBy: add, file or search).
-- **contentUpdates(id, type)**: for mods, plugins or datapacks, finds which have newer versions on Modrinth for the server's loader and Minecraft version. Files added by hand that are on Modrinth are recognised by their SHA-1 and get a json file (linkedBy file). A newer version is one at least as stable: a release is only updated to a release, a beta to a release or beta. Returns ['success', 'error', 'files' => file name => ['projectId', 'title', 'linkedBy', 'installed', 'latest', 'update']].
-- **updateContent(id, type, fileNames)**: replaces files with their newest versions, adding anything they now need that isn't there (projects that are there are left as they are). The server has to be stopped. Returns ['success', 'error', 'results' => file name => ['success', 'error', 'file', 'added']].
+- **contentUpdates(id, type)**: for mods, plugins or datapacks, finds which have newer versions on Modrinth for the server's loader and Minecraft version. Files added by hand that are on Modrinth are recognised by their SHA-1 and get a json file (linkedBy file). A newer version is one at least as stable: a release is only updated to a release, a beta to a release or beta. A newer version that is less stable is given as 'newer' (e.g. a project that only puts out alphas after a beta). Returns ['success', 'error', 'files' => file name => ['projectId', 'title', 'linkedBy', 'installed', 'latest', 'update', 'newer']].
+- **updateContent(id, type, fileNames, newer = false)**: replaces files with their newest versions, adding anything they now need that isn't there (projects that are there are left as they are). With newer, they are updated to the 'newer' version instead, and from then on to versions as unstable as that. The server has to be stopped. Returns ['success', 'error', 'results' => file name => ['success', 'error', 'file', 'added']].
+- **deleteContent(id, type, fileName)**: deletes a mod, plugin or datapack and the json file next to it (a datapack folder with everything in it). The server has to be stopped. Returns ['success', 'error'].
 - **linkContent(id, type, fileName, projectId)**: links a file added by hand to a Modrinth project (linkedBy search), working out its version from its file name if the project has a file of that name. **unlinkContent(id, type, fileName)** undoes it.
-Paper and Purpur also use plugins made for Spigot and Bukkit, and Waterfall those for BungeeCord.
+Paper and Purpur also use plugins made for Spigot and Bukkit, and Waterfall those for BungeeCord. Velocity and Waterfall plugins are looked for on Modrinth by loader only, as a proxy's version is its own and Modrinth lists the Minecraft versions players can join with (contentGameVersion()).
+listContents() doesn't list folders, such as a plugin's config folder, apart from datapacks that are folders (with a pack.mcmeta).
 
 # Backups
 Backups are RAR archives of the whole server folder, saved in the backups folder as [server id]/[backup name].rar, the server's mcserversInfo.json is inside the archive.
