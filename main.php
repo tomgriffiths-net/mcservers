@@ -14,9 +14,17 @@ class mcservers{
     private static $pendingWhitelistSettings = [];
     // Who is online, from the server's own list command, see manager_queryPlayers(). id => ['pending' => null|[...], 'result' => null|[...], 'skipBlankUntil' => float]
     private static $playerQueries = [];
-    // backupState.json files as last read or written: path => ['stamp' => size and modified time, 'state' => array], see serverBackupState().
+    // backupState.json files as last read or written: path => ['stamp' => size, times and inode (null: no file), 'state' => array,
+    // 'checked' => when the file was last looked at], see serverBackupState().
     private static $backupStateCache = [];
+    // The backups folder's full path: ['setting' => the backupsPath setting, 'path' => its full path, 'checked' => when].
+    private static $backupsRootCache = null;
+    // How often (seconds) a backupState.json is looked at for changes made by something else. Only the PC a server is on writes its
+    // backupState.json, so in between what this PC knows is used, and a backups folder on a network share (into OneDrive) isn't touched.
+    private const BACKUP_STATE_RECHECK = 600;
     private const BACKUP_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    // Backup archive types, a backup is [backup name].[type]. 7z is made by default, rar is from older versions (or the backupFormat setting).
+    private const BACKUP_TYPES = ["7z", "rar"];
     private static $invalidBackupTimeWarned = [];
     private static $moveWorkerProcs = [];      // move token => the moveWorker process started for it
     private static $isMoveWorker = false;
@@ -36,7 +44,10 @@ class mcservers{
             "backupsPath"            => "mcserverbackups",
             "hideServerStdx"         => true,
             "openServersInNewWindow" => false,
-            "logServerMessages"      => true
+            "logServerMessages"      => true,
+            // New backups are 7z archives, "rar" makes them RAR archives (needs RAR that can create them, see e_rar::canCreate()).
+            // Backups of either kind can always be listed, restored and deleted.
+            "backupFormat"           => "7z"
         );
         foreach($defaultSettings as $settingName => $settingValue){
             settings::set($settingName, $settingValue, false);
@@ -681,6 +692,9 @@ class mcservers{
         unset($defaultServerData);
         
         $serversPath = self::serverDir();
+        if(!is_string($serversPath)){
+            return self::createFailed("The servers folder (the serversPath setting) couldn't be found or made" . (self::$lastFileError !== null ? ": " . self::$lastFileError : ""));
+        }
         $server = 1;
         // The main PC chooses ids when there are nodes, so they are unique across PCs.
         if($id !== null){
@@ -813,7 +827,7 @@ class mcservers{
             ];
 
             if(!self::editServerPropertiesFile($server, $newProperties)){
-                return self::createFailed("Failed to edit server.properties");
+                return $abandon("Failed to edit server.properties");
             }
         }
 
@@ -1224,7 +1238,19 @@ class mcservers{
             if(isset($getLatest['specialVersion']) && is_string($getLatest['specialVersion'])){
                 $result = self::saferEval(self::tagServerInfo($getLatest['specialVersion'], $version, ""));
                 if(gettype($result) !== $getLatest['specialVersionSuccessType']){
-                    mklog(2, "Failed to run getLatest specialVersion function");
+                    // Most often a version with no builds on the channel (a new Minecraft version's builds are alpha or beta at first).
+                    $builds = is_string($getLatest['listSpecialVersions'] ?? null) ? self::saferEval(self::tagServerInfo($getLatest['listSpecialVersions'], $version, "")) : null;
+                    if($builds === []){
+                        // The channels after this one in the type's list are the less stable ones.
+                        $channels = is_array($getLatest['channels'] ?? null) ? $getLatest['channels'] : [];
+                        $position = array_search($version['channel'] ?? null, $channels, true);
+                        $lessStable = $position === false ? [] : array_slice($channels, $position + 1);
+                        mklog(2, "There are no " . ($version['channel'] ?? "") . " builds of " . ($version['type'] ?? "") . " " . ($version['version'] ?? "")
+                            . ($lessStable !== [] ? " yet, a less stable channel may have some (" . implode(" or ", array_map(fn($c) => "chan=" . $c, $lessStable)) . ")" : ""));
+                    }
+                    else{
+                        mklog(2, "Failed to run getLatest specialVersion function");
+                    }
                     return null;
                 }
                 $version['specialVersion'] = $result;
@@ -1295,6 +1321,25 @@ class mcservers{
      * The versions of a PaperMC project (e.g. velocity) that have builds in a channel or a more stable one, newest first.
      * Velocity's releases are its recommended builds, and its snapshots have none.
      */
+    /**
+     * The newest version of a PaperMC project (paper, waterfall...) that has a build on a channel (or a more stable one), as a new
+     * Minecraft version only has alpha or beta builds for its first weeks. Stops at the first one, unlike papermcVersionsWithBuilds().
+     *
+     * @return string|null The version, or null if none has one or the API can't be reached.
+     */
+    public static function papermcLatestVersionWithBuilds(string $project, string $channel):?string{
+        $versions = papermc_downloads_api_v3::listVersions($project);
+        if(!is_array($versions)){
+            return null;
+        }
+        foreach($versions as $version){
+            $builds = papermc_downloads_api_v3::listBuilds($project, (string) $version, $channel);
+            if(is_array($builds) && $builds !== []){
+                return (string) $version;
+            }
+        }
+        return null;
+    }
     public static function papermcVersionsWithBuilds(string $project, string $channel):?array{
         $versions = papermc_downloads_api_v3::listVersions($project);
         if(!is_array($versions)){
@@ -2883,7 +2928,7 @@ class mcservers{
             $backupNameFile = self::joinPath($backupsPath, $id, $backupName);
 
             // The .json is from older versions, which saved the server's settings next to the rar as well as in it.
-            if(@unlink($backupNameFile . ".rar") | @unlink($backupNameFile . ".json")){
+            if(@unlink($backupNameFile . ".7z") | @unlink($backupNameFile . ".rar") | @unlink($backupNameFile . ".json")){
                 mklog(1, 'Overwriting backup ' . $backupName . ' of server ' . $id);
             }
             else{
@@ -2897,11 +2942,13 @@ class mcservers{
                 ];
             }
 
-            $command = e_rar::createCmd($serverDir, $backupNameFile . ".rar");
+            $format = self::backupFormat();
+            // 7z at level 3 (fast): about as quick as RAR's default, a world's region files are compressed already.
+            $command = $format === "rar" ? e_rar::createCmd($serverDir, $backupNameFile . ".rar") : (class_exists('e_7zip') ? e_7zip::createCmd($serverDir, $backupNameFile . ".7z", 3) : null);
             if(!is_string($command)){
                 return [
                     'success' => false,
-                    'error' => "Failed to get rar command, is RAR installed?"
+                    'error' => $format === "rar" ? "Failed to get rar command, is RAR installed?" : "7zip isn't installed on this PC, it is needed to make backups"
                 ];
             }
 
@@ -2920,7 +2967,7 @@ class mcservers{
             }
 
             $localServerStats['backupName'] = $backupName;
-            $localServerStats['backupFile'] = $backupNameFile . ".rar";
+            $localServerStats['backupFile'] = $backupNameFile . "." . $format;
 
             $serverStats['newoutput'] .= self::manager_message(1, "Backup process started (" . $backupName . ")", $id);
             $serverStats['state'] = "backup";
@@ -2979,8 +3026,8 @@ class mcservers{
             // extra: ['backup' => backup name, 'backupFirst' => true, 'keepBackup' => true, 'warnSeconds' => 10]
             $name = (is_array($extra) && is_string($extra['backup'] ?? null)) ? $extra['backup'] : "";
             $backupsPath = self::settingPath("backupsPath");
-            $archive = is_string($backupsPath) && self::validBackupName($name) ? self::joinPath($backupsPath, $id, $name . ".rar") : "";
-            if($archive === "" || !is_file($archive)){
+            $archive = is_string($backupsPath) ? (self::backupArchive(self::joinPath($backupsPath, $id), $name) ?? "") : "";
+            if($archive === ""){
                 return [
                     'success' => false,
                     'error' => "There is no backup called " . $name . " of this server on this PC"
@@ -2998,10 +3045,12 @@ class mcservers{
                     'error' => "The server is " . $serverStats['state'] . ", it can be restored when it is stopped or online"
                 ];
             }
-            if(e_rar::path() === null){
+            // Checked now (with a made up folder) rather than once the server has been stopped.
+            $canExtract = self::backupExtractCommand($archive, sys_get_temp_dir());
+            if(is_array($canExtract)){
                 return [
                     'success' => false,
-                    'error' => "RAR isn't installed on this PC, it is needed to extract the backup"
+                    'error' => $canExtract['error']
                 ];
             }
             $warnSeconds = (is_array($extra) && is_numeric($extra['warnSeconds'] ?? null)) ? min(max((int) $extra['warnSeconds'], 0), 3600) : 10;
@@ -4063,7 +4112,7 @@ class mcservers{
             // A node's server whose backups are in this PC's OneDrive folder, reached over the network: this PC does the OneDrive things.
             if($action === "setBackupStorage" && self::managedOneDriveFolder() !== null){
                 $folder = self::backupsFolder((string) ($args[0] ?? ""));
-                if($folder !== null && is_string($args[1] ?? null) && self::validBackupName($args[1]) && is_file(self::joinPath($folder, $args[1] . ".rar"))){
+                if($folder !== null && is_string($args[1] ?? null) && self::backupArchive($folder, $args[1]) !== null){
                     return self::setBackupStorage((string) $args[0], $args[1], (string) ($args[2] ?? ""));
                 }
             }
@@ -7899,13 +7948,73 @@ class mcservers{
             return false;
         }
         $list = [];
-        foreach(glob(self::joinPath($backupsPath, $id, "*.rar")) ?: [] as $file){
-            $name = basename($file, ".rar");
+        foreach(self::backupArchives(self::joinPath($backupsPath, $id)) as $name => $file){
+            $name = (string) $name;
             $autoTime = self::autoBackupTime($name);
-            $list[] = ['name' => $name, 'time' => $autoTime ?? (int) @filemtime($file), 'size' => (int) @filesize($file), 'auto' => $autoTime !== null];
+            $list[] = ['name' => $name, 'time' => $autoTime ?? (int) @filemtime($file), 'size' => (int) @filesize($file), 'auto' => $autoTime !== null, 'type' => pathinfo($file, PATHINFO_EXTENSION)];
         }
         usort($list, fn($a, $b) => $b['time'] <=> $a['time']);
         return $list;
+    }
+    /**
+     * The archive of a backup in a backups folder, whichever type it is (see BACKUP_TYPES), or null if there is none.
+     */
+    private static function backupArchive(string $folder, string $name):?string{
+        if(!self::validBackupName($name)){
+            return null;
+        }
+        foreach(self::BACKUP_TYPES as $type){
+            $file = self::joinPath($folder, $name . "." . $type);
+            if(is_file($file)){
+                return $file;
+            }
+        }
+        return null;
+    }
+    /**
+     * The backup archives in a folder of every type, optionally only names starting with something (such as "auto-").
+     *
+     * @return array Backup name => archive path.
+     */
+    private static function backupArchives(string $folder, string $prefix=""):array{
+        $found = [];
+        foreach(self::BACKUP_TYPES as $type){
+            foreach(glob(self::joinPath($folder, $prefix . "*." . $type)) ?: [] as $file){
+                $name = basename($file, "." . $type);
+                // A name made both ways keeps the first type (7z).
+                if(!isset($found[$name])){
+                    $found[$name] = $file;
+                }
+            }
+        }
+        return $found;
+    }
+    /**
+     * The type new backups are made as: the backupFormat setting, "7z" unless it is "rar" and RAR can create archives on this PC.
+     */
+    private static function backupFormat():string{
+        if(settings::read("backupFormat") === "rar"){
+            if(class_exists('e_rar') && (!method_exists('e_rar', 'canCreate') || e_rar::canCreate())){
+                return "rar";
+            }
+            mklog(2, "The backupFormat setting is rar, but RAR can't create archives on this PC, making a 7z backup");
+        }
+        return "7z";
+    }
+    /**
+     * The command that extracts a backup archive of either type into a folder (which needs to exist), or why there isn't one.
+     * 7z backups need 7zip, rar ones need RAR, an unrar or 7zip with RAR support.
+     */
+    private static function backupExtractCommand(string $archive, string $destDir):string|array{
+        if(str_ends_with(strtolower($archive), ".rar")){
+            $command = class_exists('e_rar') && method_exists('e_rar', 'extractCmd') ? e_rar::extractCmd($archive, $destDir) : null;
+            if($command === null && class_exists('e_7zip') && e_7zip::supportsRar()){
+                $command = e_7zip::extractCmd($archive, $destDir);
+            }
+            return $command ?? ['error' => "This is an older RAR backup, and nothing on this PC can open .rar files: install RAR, or unrar (the e_rar package can)"];
+        }
+        $command = class_exists('e_7zip') ? e_7zip::extractCmd($archive, $destDir) : null;
+        return $command ?? ['error' => "7zip isn't installed on this PC, it is needed to extract the backup"];
     }
     /**
      * A server's backups folder as a full path, as the backups path can be relative to PHP-CLI's folder.
@@ -7915,7 +8024,15 @@ class mcservers{
         if(!is_string($backupsPath) || preg_match('/^\d{3}$/', $id) !== 1){
             return null;
         }
+        // realpath() goes to the folder's drive or share, so it is only asked again every BACKUP_STATE_RECHECK seconds.
+        $cached = self::$backupsRootCache;
+        if(is_array($cached) && $cached['setting'] === $backupsPath && time() - $cached['checked'] < self::BACKUP_STATE_RECHECK){
+            return self::joinPath($cached['path'], $id);
+        }
         $full = realpath($backupsPath);
+        if(is_string($full)){
+            self::$backupsRootCache = ['setting' => $backupsPath, 'path' => $full, 'checked' => time()];
+        }
         return self::joinPath(is_string($full) ? $full : $backupsPath, $id);
     }
     /**
@@ -8021,18 +8138,21 @@ class mcservers{
             return [];
         }
         $out = [];
-        exec('attrib ' . cmd::arg(self::joinPath($folder, "*.rar")) . ' 2>&1', $out);
+        foreach(self::BACKUP_TYPES as $type){
+            exec('attrib ' . cmd::arg(self::joinPath($folder, "*." . $type)) . ' 2>&1', $out);
+        }
         $storage = [];
         foreach($out as $line){
             // The attributes come before the file's path, which starts with a drive or \\.
-            if(preg_match('/^(.*?)\s*((?:[A-Za-z]:\\\\|\\\\\\\\).*)$/', rtrim($line), $m) !== 1 || !str_ends_with(strtolower($m[2]), ".rar")){
+            $type = strtolower(pathinfo(rtrim($line), PATHINFO_EXTENSION));
+            if(preg_match('/^(.*?)\s*((?:[A-Za-z]:\\\\|\\\\\\\\).*)$/', rtrim($line), $m) !== 1 || !in_array($type, self::BACKUP_TYPES, true)){
                 continue;
             }
             $flags = strtoupper(str_replace(" ", "", $m[1]));
             if(preg_match('/^[ARSHOIXVPUBL]*$/', $flags) !== 1){
                 continue; // Not a file's line, such as "Access denied - [file]"
             }
-            $name = basename(str_replace("\\", "/", $m[2]), ".rar");
+            $name = basename(str_replace("\\", "/", $m[2]), "." . $type);
             $storage[$name] = str_contains($flags, "P") ? "pinned" : (str_contains($flags, "U") || str_contains($flags, "O") ? "online" : "local");
         }
         return $storage;
@@ -8045,8 +8165,8 @@ class mcservers{
      */
     public static function setBackupStorage(string $id, string $name, string $where):array{
         $folder = self::backupsFolder($id);
-        $file = $folder !== null && self::validBackupName($name) ? self::joinPath($folder, $name . ".rar") : "";
-        if($file === "" || !is_file($file)){
+        $file = $folder !== null ? (self::backupArchive($folder, $name) ?? "") : "";
+        if($file === ""){
             return ['success' => false, 'error' => "There is no backup called " . $name . " of server " . $id . " on this PC"];
         }
         if(self::managedOneDriveFolder() === null){
@@ -8071,8 +8191,8 @@ class mcservers{
      */
     public static function deleteBackup(string $id, string $name):array{
         $folder = self::backupsFolder($id);
-        $file = $folder !== null && self::validBackupName($name) ? self::joinPath($folder, $name . ".rar") : "";
-        if($file === "" || !is_file($file)){
+        $file = $folder !== null ? (self::backupArchive($folder, $name) ?? "") : "";
+        if($file === ""){
             return ['success' => false, 'error' => "There is no backup called " . $name . " of server " . $id . " on this PC"];
         }
         $job = self::$backupJobs[$id] ?? null;
@@ -8297,8 +8417,9 @@ class mcservers{
 
         $backups = [];
         $sizes = [];
-        foreach(glob(self::joinPath($dir, "auto-*.rar")) ?: [] as $file){
-            $name = basename($file, ".rar");
+        $archives = self::backupArchives($dir, "auto-");
+        foreach($archives as $name => $file){
+            $name = (string) $name;
             $time = self::autoBackupTime($name);
             if($time !== null){
                 $backups[$name] = $time;
@@ -8313,9 +8434,8 @@ class mcservers{
             if(in_array($name, $keep, true)){
                 continue;
             }
-            $file = self::joinPath($dir, $name);
-            if(@unlink($file . ".rar")){
-                @unlink($file . ".json");
+            if(@unlink($archives[$name])){
+                @unlink(self::joinPath($dir, $name) . ".json");
                 mklog(1, "Deleted old automatic backup " . $name . " of server " . $id);
             }
             else{
@@ -8335,23 +8455,28 @@ class mcservers{
             return [];
         }
         $file = self::joinPath($folder, "backupState.json");
-        // The automatic backup check asks every 30 seconds for every server, so the file is only opened again when it has changed:
-        // opening a file in OneDrive every 30 seconds is something OneDrive notices, and a read OneDrive gets in the way of isn't taken as an empty state.
+        // The automatic backup check asks every 30 seconds for every server. Even looking at a file's size and times opens it on Windows,
+        // and over a network share that happens on the PC the share is on, in OneDrive. So what was last read or written is used, and the
+        // file is only looked at again every BACKUP_STATE_RECHECK seconds (for changes made by hand), and only read again if it changed.
+        $cached = self::$backupStateCache[$file] ?? null;
+        if(is_array($cached) && time() - $cached['checked'] < self::BACKUP_STATE_RECHECK){
+            return $cached['state'];
+        }
         clearstatcache(true, $file);
         $stamp = self::backupStateStamp($file);
         if($stamp !== null){
-            $cached = self::$backupStateCache[$file] ?? null;
             if(is_array($cached) && $cached['stamp'] === $stamp){
+                self::$backupStateCache[$file]['checked'] = time();
                 return $cached['state'];
             }
             $contents = @file_get_contents($file);
             if($contents === false){
                 // Not readable just now: what was read before, or nothing until it can be (setAutoBackupState() doesn't write over it meanwhile).
-                return is_array($cached) ? $cached['state'] : [];
+                return is_array($cached) && $cached['stamp'] !== null ? $cached['state'] : [];
             }
             $state = json_decode($contents, true);
             $state = is_array($state) ? $state : [];
-            self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state];
+            self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state, 'checked' => time()];
             return $state;
         }
         unset(self::$backupStateCache[$file]);
@@ -8367,6 +8492,16 @@ class mcservers{
         if($state !== [] && self::ensureDir($folder) && self::writeFileSafely($file, (string) json_encode($state, JSON_PRETTY_PRINT))){
             // Moved, so a later server with this id doesn't get this one's backup times if backupState.json is deleted.
             self::forgetLegacyBackupState($id, dirname($folder));
+            clearstatcache(true, $file);
+            $stamp = self::backupStateStamp($file);
+            if($stamp !== null){
+                self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state, 'checked' => time()];
+            }
+            return $state;
+        }
+        // No file yet (a server that hasn't been backed up): remembered too, so the old shared files aren't read every 30 seconds.
+        if($state === []){
+            self::$backupStateCache[$file] = ['stamp' => null, 'state' => [], 'checked' => time()];
         }
         return $state;
     }
@@ -8403,7 +8538,7 @@ class mcservers{
             return;
         }
         // A file that is there but couldn't be read isn't written over with only this value, it is tried again next time.
-        if(is_file($file) && !isset(self::$backupStateCache[$file])){
+        if(!isset(self::$backupStateCache[$file]) && is_file($file)){
             mklog(2, "Couldn't read " . $file . ", the backup state of server " . $id . " is saved once it can be");
             return;
         }
@@ -8417,7 +8552,7 @@ class mcservers{
         clearstatcache(true, $file);
         $stamp = self::backupStateStamp($file);
         if($stamp !== null){
-            self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state];
+            self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state, 'checked' => time()];
         }
     }
     /**
@@ -8435,6 +8570,13 @@ class mcservers{
         $servers = self::allServers();
         if(!is_array($servers)){
             return;
+        }
+        // Remembered backup states of servers no longer on this PC are forgotten, so one that comes back reads its file again.
+        $here = array_flip(array_map("strval", $servers));
+        foreach(array_keys(self::$backupStateCache) as $file){
+            if(!isset($here[basename(dirname($file))])){
+                unset(self::$backupStateCache[$file]);
+            }
         }
         foreach($servers as $id){
             $id = (string) $id;
@@ -8474,7 +8616,7 @@ class mcservers{
             }
 
             $running = isset(self::$serverStats[$id]) && self::$serverStats[$id]['state'] !== "stopped";
-            if($settings['skipIfUnused'] && !$running && ($state[$id]['usedSinceBackup'] ?? true) === false){
+            if($settings['skipIfUnused'] && !$running && (self::serverBackupState($id)['usedSinceBackup'] ?? true) === false){
                 self::manager_note($id, 1, "Skipping the automatic backup, the server hasn't been started since its last backup");
                 continue;
             }
@@ -8696,7 +8838,7 @@ class mcservers{
             if($status['running']){
                 return;
             }
-            // The exit code is only known the first time the process is seen to have finished. 1 is a warning that doesn't stop RAR extracting.
+            // The exit code is only known the first time the process is seen to have finished. 1 is a warning that doesn't stop 7zip or RAR extracting.
             $exit = is_int($status['exitcode'] ?? null) ? $status['exitcode'] : -1;
             if(is_resource($job['restoreProc'] ?? null)){
                 proc_close($job['restoreProc']);
@@ -8837,11 +8979,10 @@ class mcservers{
     private static function manager_startRestoreExtract(string $id):void{
         $job = &self::$backupJobs[$id];
         $backupsPath = self::settingPath("backupsPath");
-        $archive = is_string($backupsPath) ? self::joinPath($backupsPath, $id, $job['name'] . ".rar") : "";
+        $archive = is_string($backupsPath) ? (self::backupArchive(self::joinPath($backupsPath, $id), $job['name']) ?? "") : "";
         $dirs = self::restoreDirs($id);
-        $rar = e_rar::path();
-        if($archive === "" || !is_file($archive) || $dirs === false || $rar === null){
-            self::manager_finishBackupJob($id, false, $rar === null ? "RAR isn't installed on this PC" : "The backup or its folders couldn't be found, nothing was restored");
+        if($archive === "" || $dirs === false){
+            self::manager_finishBackupJob($id, false, "The backup or its folders couldn't be found, nothing was restored");
             return;
         }
         [$new, $old] = $dirs;
@@ -8866,8 +9007,13 @@ class mcservers{
         $properties = self::parseServerPropertiesFile($id);
         $job['propertiesBefore'] = is_array($properties) ? ['server-port' => $properties['server-port'] ?? null, 'server-ip' => $properties['server-ip'] ?? null] : null;
 
-        // x: extract with folders, -o+: overwrite, -y: yes to all. RAR needs the trailing separator to treat it as a folder.
-        $command = cmd::arg($rar) . ' x -o+ -y ' . cmd::arg($archive) . ' ' . cmd::arg(rtrim($new, '\\/') . DIRECTORY_SEPARATOR);
+        // 7zip for 7z backups, RAR (or unrar, or 7zip with RAR support) for older rar ones.
+        $command = self::backupExtractCommand($archive, $new);
+        if(is_array($command)){
+            self::manager_finishBackupJob($id, false, $command['error'] . ", nothing was restored");
+            return;
+        }
+        $job['restoreType'] = strtolower(pathinfo($archive, PATHINFO_EXTENSION));
         $job['restoreProc'] = proc_open($command, [0 => ['pipe', 'r'], 1 => ['file', self::nullDevice(), 'w'], 2 => ['file', self::nullDevice(), 'w']], $pipes);
         if(!is_resource($job['restoreProc'])){
             self::manager_finishBackupJob($id, false, "Failed to start extracting the backup, nothing was restored");
@@ -8882,7 +9028,7 @@ class mcservers{
         self::manager_note($id, 1, "Extracting backup " . $job['name']);
     }
     /**
-     * Swaps the extracted backup in for the server's files once RAR has finished, then deletes the replaced ones.
+     * Swaps the extracted backup in for the server's files once 7zip or RAR has finished, then deletes the replaced ones.
      */
     private static function manager_finishRestoreExtract(string $id, int $exit):void{
         $job = &self::$backupJobs[$id];
@@ -8894,7 +9040,9 @@ class mcservers{
             $job['result'] = [false, $error . ", the server wasn't changed", []];
         };
         if($exit > 1){
-            $failed("Extracting the backup failed (RAR exit code " . $exit . (in_array($exit, [5, 9], true) ? ", is the disk full?" : "") . ")");
+            // RAR's 5 and 9 are write errors, 7zip has 2 for every fatal error, a full disk included.
+            $rar = ($job['restoreType'] ?? "rar") === "rar";
+            $failed("Extracting the backup failed (" . ($rar ? "RAR" : "7zip") . " exit code " . $exit . (($rar ? in_array($exit, [5, 9], true) : $exit === 2) ? ", is the disk full?" : "") . ")");
             return;
         }
 
@@ -8931,7 +9079,7 @@ class mcservers{
         self::setAutoBackupState($id, "usedSinceBackup", true);
         if(!$job['keepBackup']){
             $backupsPath = self::settingPath("backupsPath");
-            $archive = is_string($backupsPath) ? self::joinPath($backupsPath, $id, $job['name'] . ".rar") : "";
+            $archive = is_string($backupsPath) ? (self::backupArchive(self::joinPath($backupsPath, $id), $job['name']) ?? "") : "";
             if($archive === "" || !@unlink($archive)){
                 $warnings[] = "Backup " . $job['name'] . " couldn't be deleted";
             }
@@ -9206,7 +9354,7 @@ class mcservers{
             return false;
         }
 
-        if(is_file(self::joinPath($backupsPath, $id, $backupName) . ".rar") && !$overwrite){
+        if(self::backupArchive(self::joinPath($backupsPath, $id), $backupName) !== null && !$overwrite){
             mklog(2,'The backup ' . $backupName . ' for server ' . $id . ' already exists, backup not created');
             return false;
         }
@@ -9565,7 +9713,7 @@ class mcservers{
         $folder = self::backupsFolder($id);
         $count = 0;
         $bytes = 0;
-        foreach($folder !== null && is_dir($folder) ? (glob(self::joinPath($folder, "*.rar")) ?: []) : [] as $file){
+        foreach($folder !== null && is_dir($folder) ? self::backupArchives($folder) : [] as $file){
             $count++;
             $bytes += (int) @filesize($file);
         }
@@ -9589,7 +9737,7 @@ class mcservers{
         }
         $deleted = 0;
         $failed = [];
-        foreach(glob(self::joinPath($folder, "*.rar")) ?: [] as $file){
+        foreach(self::backupArchives($folder) as $file){
             if(@unlink($file)){
                 $deleted++;
             }
@@ -9604,6 +9752,7 @@ class mcservers{
         if(is_file($statePath)){
             @unlink($statePath);
         }
+        unset(self::$backupStateCache[$statePath]);
         self::forgetLegacyBackupState($id, dirname($folder));
         @rmdir($folder);
         mklog(1, "Deleted the " . $deleted . " backups of deleted server " . $id);
@@ -9691,6 +9840,17 @@ class mcservers{
      */
     private static function ensureDir(string $dir):bool{
         $dir = self::joinPath($dir);
+        // A relative path (the defaults, such as "mcservers") is from PHP-CLI's folder. Made whole first, or its first part's parent
+        // would be "." and taken for a drive that isn't there.
+        $absolute = DIRECTORY_SEPARATOR === "\\" ? preg_match('#^(?:[A-Za-z]:\\\\|\\\\\\\\)#', $dir) === 1 : str_starts_with($dir, "/");
+        if(!$absolute){
+            $cwd = getcwd();
+            if($cwd === false){
+                self::$lastFileError = "the current folder couldn't be found, for " . $dir;
+                return false;
+            }
+            $dir = self::joinPath($cwd, $dir);
+        }
         // PHP on Windows can't stat the root of a network share (\\server\share, or a drive mapped to one such as M:\), so is_dir() says
         // it isn't there, and may say so for folders in it too. It can be opened though.
         if(is_dir($dir) || self::canOpenDir($dir)){

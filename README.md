@@ -4,7 +4,7 @@ This is a package for PHP-CLI that is able to manage local minecraft servers on 
 
 Each server runs with the Java it needs, installed through the e_java package when the server is created or updated. Most types run on exactly the Java their Minecraft version is made for
 (the server's exactJavaVersion, e.g. Java 21 for 1.21.1 even when Java 25 is installed), types that only say a minimum (Velocity and Waterfall) use the oldest installed Java that is at least the server's minJavaVersion.
-Servers made by older versions of mcservers have their Java worked out once when PHP-CLI next starts. Backups need RAR, which the e_rar package can install (on Ubuntu that is RARLAB's rar from apt).
+Servers made by older versions of mcservers have their Java worked out once when PHP-CLI next starts. Backups need 7zip, which the e_7zip package installs. Backups made by older versions are RAR archives, restoring one needs RAR or an unrar (the e_rar package can install either, on Fedora it asks which), or a 7zip that can open .rar files (Windows' 7-Zip can).
 
 # Server types
 The types are vanilla, paper, purpur, forge, neoforge, velocity and waterfall, see typeInfo.json.
@@ -55,7 +55,7 @@ Paper and Purpur also use plugins made for Spigot and Bukkit, and Waterfall thos
 listContents() doesn't list folders, such as a plugin's config folder, apart from datapacks that are folders (with a pack.mcmeta).
 
 # Backups
-Backups are RAR archives of the whole server folder, saved in the backups folder as [server id]/[backup name].rar, the server's mcserversInfo.json is inside the archive.
+Backups are 7z archives of the whole server folder (7zip's fast level 3, a world's region files are already compressed), saved in the backups folder as [server id]/[backup name].7z, the server's mcserversInfo.json is inside the archive. Backups made by older versions are [backup name].rar: they are listed, restored, deleted and kept or cleaned up the same way, restoring one needs something that can open .rar files (see above). The backupFormat setting ("7z" by default) can be "rar" to keep making RAR backups, which needs RAR that can create archives (e_rar::canCreate(), on Fedora the full rar), otherwise 7z backups are made.
 A running server is stopped for a backup (so the backup is complete), and started again afterwards. Backups are done one at a time.
 
 Every server is backed up automatically each day at 04:00 by default, set by autoBackup in its mcserversInfo.json (see Server Data), or with **setAutoBackupSettings(id, changes)** (the website's Backups page uses it). The days of the week can be limited with days, e.g. ["sat", "sun"]. Players are warned 5 minutes before the server stops.
@@ -63,7 +63,7 @@ Changing the time or days never starts a backup straight away, even if the new t
 **backupOverview(id)** gives a server's settings, when its next automatic backup is, and its backups, saying which automatic ones the keep settings will delete. **listBackups(id)** lists a server's backups.
 A server that hasn't been started since its last backup is skipped. Automatic backups are named auto-[date]_[time], e.g. auto-2026-12-11_04-00-00, and only these are ever deleted:
 after each automatic backup, the newest one of each of the last 3 days is kept, plus the newest of the week before those, so there are 4, the oldest being 3 to 9 days old.
-A backup time missed while the server manager wasn't running is caught up once when it next runs. The manager keeps track of this in backupState.json in each server's backups folder ([server id]/backupState.json), with lastSlot, usedSinceBackup and latest (the newest backup's name). As a server is only on one PC, PCs sharing a backups folder (such as a network share) never write the same file. Older versions kept every server's in autoBackups.json and latestBackups.json, which is carried over the first time.
+A backup time missed while the server manager wasn't running is caught up once when it next runs. The manager keeps track of this in backupState.json in each server's backups folder ([server id]/backupState.json), with lastSlot, usedSinceBackup and latest (the newest backup's name). As a server is only on one PC, PCs sharing a backups folder (such as a network share) never write the same file. The file is only written when something in it changes (a backup time passing, the server starting, a backup finishing), and the check for due backups every 30 seconds doesn't open it, it looks at its size and modified time and only reads it again if it has changed, so a backups folder in OneDrive isn't touched every 30 seconds. Older versions kept every server's in autoBackups.json and latestBackups.json, which is carried over the first time.
 
 Backups made by hand are named manual-[date]_[time] unless a name is given, players get a 10 second warning before a running server stops.
 
@@ -143,7 +143,7 @@ All commands start with "mcservers", some functionality is only available throug
 ## Command info
 - **server [selector] list (ping)**: This prints a table of server information to the console, the ping option can be specified to also include on/off information.
 - **server [selector] start/stop**: Starts or stops the selected servers.
-- **server [selector] backup ([backup name]) (yes)**: Creates a RAR backup of the selected servers, by default the backup name is manual-[date]_[time], otherwise the name can be specified with [backup name] but is optional, the "yes" option can also be specified to force overwrite a named backup. A running server gets a 10 second warning, is stopped for the backup and started again afterwards.
+- **server [selector] backup ([backup name]) (yes)**: Creates a backup (7z, see backupFormat) of the selected servers, by default the backup name is manual-[date]_[time], otherwise the name can be specified with [backup name] but is optional, the "yes" option can also be specified to force overwrite a named backup. A running server gets a 10 second warning, is stopped for the backup and started again afterwards.
 - **server [selector] sendcommand [command]**: Sends a specified command to the selected servers, the command does not need to be in quotes as it is anything following sendcommand.
 
 - **create (options)**: Creates a server with the specified options, options are: chan= (update channel), type= (server type), ver= (minecraft version), sver= (special version e.g. a build number).

@@ -1,6 +1,6 @@
 {
     "id": "mcservers",
-    "version": "1.41.0",
+    "version": "1.42.0",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
@@ -9,20 +9,25 @@
             "min": "1.10.2"
         },
         {
-            "id": "communicator_server",
-            "min": "1.19.2"
-        },
-        {
             "id": "communicator_client",
             "min": "1.10.1"
         },
         {
+            "id": "communicator_server",
+            "min": "1.19.2"
+        },
+        {
+            "id": "e_7zip",
+            "min": "1.5.0"
+        },
+        {
             "id": "e_java",
-            "min": "1.0.0"
+            "min": "1.1.0"
         },
         {
             "id": "e_rar",
-            "min": "1.0.0"
+            "min": "1.1.0",
+            "optional": true
         },
         {
             "id": "forge_installer",
@@ -61,12 +66,13 @@
             "min": "1.0.0"
         }
     ],
-    "minCliVersion": "2.7.2",
+    "minCliVersion": "2.8.0",
     "minPhpVersion": "8.2.0",
     "operatingSystems": [
         "windows",
-        "ubuntu"
+        "ubuntu",
+        "fedora"
     ],
     "architectures": [],
-    "description": "Plugin, mod and datapack lists no longer show folders, and Velocity and Waterfall plugins can be added and updated from Modrinth. Servers and proxies can show who is online, read from their own list command, and players can be kicked, sent to another of a proxy's servers or removed from the whitelist"
+    "description": "Backups are 7z archives now, older RAR backups can still be restored (with RAR, an unrar, or a 7zip that can open them), the backupFormat setting can keep making RAR backups, and Fedora is supported, and a Paper or Waterfall server made without a version gets the newest version that has a build on its channel (a new Minecraft version's builds are alpha or beta at first), and servers and backups can be made with the default (relative) folders on a new install, the automatic backup check looks at backupState.json files only every 10 minutes instead of every 30 seconds (a backups folder on a network share into OneDrive kept OneDrive processing changes), and skipIfUnused skips backups of servers not started since their last backup again"
 }
