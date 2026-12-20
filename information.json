@@ -1,6 +1,6 @@
 {
     "id": "mcservers",
-    "version": "1.42.0",
+    "version": "1.42.1",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
@@ -74,5 +74,5 @@
         "fedora"
     ],
     "architectures": [],
-    "description": "Backups are 7z archives now, older RAR backups can still be restored (with RAR, an unrar, or a 7zip that can open them), the backupFormat setting can keep making RAR backups, and Fedora is supported, and a Paper or Waterfall server made without a version gets the newest version that has a build on its channel (a new Minecraft version's builds are alpha or beta at first), and servers and backups can be made with the default (relative) folders on a new install, the automatic backup check looks at backupState.json files only every 10 minutes instead of every 30 seconds (a backups folder on a network share into OneDrive kept OneDrive processing changes), and skipIfUnused skips backups of servers not started since their last backup again"
+    "description": "A backups folder that can't be reached for a moment (a network share) or a backupState.json OneDrive is holding is no longer taken as an empty backup state, which could skip a backup silently and then make the server look used so the next one wasn't skipped"
 }

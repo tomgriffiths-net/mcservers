@@ -15,8 +15,11 @@ class mcservers{
     // Who is online, from the server's own list command, see manager_queryPlayers(). id => ['pending' => null|[...], 'result' => null|[...], 'skipBlankUntil' => float]
     private static $playerQueries = [];
     // backupState.json files as last read or written: path => ['stamp' => size, times and inode (null: no file), 'state' => array,
-    // 'checked' => when the file was last looked at], see serverBackupState().
+    // 'checked' => when the file was last looked at], see loadBackupState().
     private static $backupStateCache = [];
+    // Backup state values that couldn't be saved yet: id => [key => value], see setAutoBackupState().
+    private static $pendingBackupState = [];
+    private static $backupStateWaitWarned = [];
     // The backups folder's full path: ['setting' => the backupsPath setting, 'path' => its full path, 'checked' => when].
     private static $backupsRootCache = null;
     // How often (seconds) a backupState.json is looked at for changes made by something else. Only the PC a server is on writes its
@@ -5770,7 +5773,7 @@ class mcservers{
         $mainServers = settings::read('mainServers');
         return [
             'success' => true, 'error' => "", 'files' => $files, 'dirs' => $dirs,
-            'backupState' => self::serverBackupState($id) ?: null,
+            'backupState' => self::loadBackupState($id, true) ?: null,
             'mainServer' => is_array($mainServers) && in_array($id, $mainServers)
         ];
     }
@@ -8450,34 +8453,59 @@ class mcservers{
      * Older versions kept every server's in autoBackups.json and latestBackups.json, which is carried over the first time.
      */
     private static function serverBackupState(string $id):array{
+        return self::loadBackupState($id, false) ?? [];
+    }
+    /**
+     * Reads a server's backup state, with any values still waiting to be saved (see setAutoBackupState()).
+     *
+     * The automatic backup check asks every 30 seconds for every server. Even looking at a file's size and times opens it on Windows, and over
+     * a network share that happens on the PC the share is on, in OneDrive. So unless $fresh, what was last read or written is used, and the file
+     * is only looked at again every BACKUP_STATE_RECHECK seconds (for changes made by hand), and only read again if it changed. Decisions and
+     * writes use $fresh, so they go by the file as it is.
+     *
+     * @return array|null The state, or null if it can't be told just now: the backups folder can't be reached, or the file can't be read or
+     * isn't complete (being written, or held by OneDrive). Nothing is decided or written from a guess then, as a write would replace the
+     * rest of the state (whether the server was used, its newest backup) with nothing.
+     */
+    private static function loadBackupState(string $id, bool $fresh):?array{
         $folder = self::backupsFolder($id);
         if($folder === null){
-            return [];
+            return null;
         }
         $file = self::joinPath($folder, "backupState.json");
-        // The automatic backup check asks every 30 seconds for every server. Even looking at a file's size and times opens it on Windows,
-        // and over a network share that happens on the PC the share is on, in OneDrive. So what was last read or written is used, and the
-        // file is only looked at again every BACKUP_STATE_RECHECK seconds (for changes made by hand), and only read again if it changed.
         $cached = self::$backupStateCache[$file] ?? null;
-        if(is_array($cached) && time() - $cached['checked'] < self::BACKUP_STATE_RECHECK){
-            return $cached['state'];
+        $pending = self::$pendingBackupState[$id] ?? [];
+        if(!$fresh && is_array($cached) && time() - $cached['checked'] < self::BACKUP_STATE_RECHECK){
+            return array_replace($cached['state'], $pending);
         }
+        // Not sure just now: a quick look carries on with what was known, a decision waits.
+        $unsure = fn():?array => !$fresh && is_array($cached) ? array_replace($cached['state'], $pending) : null;
+
         clearstatcache(true, $file);
         $stamp = self::backupStateStamp($file);
         if($stamp !== null){
             if(is_array($cached) && $cached['stamp'] === $stamp){
                 self::$backupStateCache[$file]['checked'] = time();
-                return $cached['state'];
+                return array_replace($cached['state'], $pending);
             }
             $contents = @file_get_contents($file);
-            if($contents === false){
-                // Not readable just now: what was read before, or nothing until it can be (setAutoBackupState() doesn't write over it meanwhile).
-                return is_array($cached) && $cached['stamp'] !== null ? $cached['state'] : [];
+            $state = is_string($contents) ? json_decode($contents, true) : null;
+            if(!is_array($state)){
+                $age = time() - (int) @filemtime($file);
+                if(!is_string($contents) || $age < 300){
+                    return $unsure();
+                }
+                // Readable but not JSON for 5 minutes, it was left damaged: started again rather than never saving anything.
+                mklog(2, "Server " . $id . "'s backup state " . $file . " was damaged, it is started again");
+                $state = [];
             }
-            $state = json_decode($contents, true);
-            $state = is_array($state) ? $state : [];
             self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state, 'checked' => time()];
-            return $state;
+            return array_replace($state, $pending);
+        }
+
+        // No file: a server that hasn't been backed up yet, or the backups folder (such as a network share) can't be reached just now.
+        if(!is_dir(dirname($folder))){
+            return $unsure();
         }
         unset(self::$backupStateCache[$file]);
         $state = [];
@@ -8497,13 +8525,13 @@ class mcservers{
             if($stamp !== null){
                 self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state, 'checked' => time()];
             }
-            return $state;
+            return array_replace($state, $pending);
         }
         // No file yet (a server that hasn't been backed up): remembered too, so the old shared files aren't read every 30 seconds.
         if($state === []){
             self::$backupStateCache[$file] = ['stamp' => null, 'state' => [], 'checked' => time()];
         }
-        return $state;
+        return array_replace($state, $pending);
     }
     /**
      * Takes a server out of the backups folder's autoBackups.json and latestBackups.json of mcservers before 1.36.0, deleting them once empty.
@@ -8527,33 +8555,60 @@ class mcservers{
             }
         }
     }
+    /**
+     * Saves one value of a server's backup state. The file is read again first and only this value changed in it. If it can't be read or
+     * written just now (a network share that is away, OneDrive holding the file) the value waits and is saved by the automatic backup check
+     * once it can be, and is used meanwhile.
+     */
     private static function setAutoBackupState(string $id, string $key, mixed $value):void{
+        self::$pendingBackupState[$id][$key] = $value;
+        self::savePendingBackupState($id);
+    }
+    private static function savePendingBackupState(string $id):bool{
+        if((self::$pendingBackupState[$id] ?? []) === []){
+            unset(self::$pendingBackupState[$id]);
+            return true;
+        }
         $folder = self::backupsFolder($id);
         if($folder === null){
-            return;
+            unset(self::$pendingBackupState[$id]);
+            return false;
         }
         $file = self::joinPath($folder, "backupState.json");
-        $state = self::serverBackupState($id);
-        if(array_key_exists($key, $state) && $state[$key] === $value){
-            return;
+
+        $state = self::loadBackupState($id, true);
+        if($state === null){
+            if(!isset(self::$backupStateWaitWarned[$id])){
+                self::$backupStateWaitWarned[$id] = true;
+                mklog(2, "Couldn't read " . $file . " just now, the backup state of server " . $id . " is saved once it can be");
+            }
+            return false;
         }
-        // A file that is there but couldn't be read isn't written over with only this value, it is tried again next time.
-        if(!isset(self::$backupStateCache[$file]) && is_file($file)){
-            mklog(2, "Couldn't read " . $file . ", the backup state of server " . $id . " is saved once it can be");
-            return;
+        $onDisk = self::$backupStateCache[$file] ?? null;
+        if(is_array($onDisk) && $onDisk['stamp'] !== null && $onDisk['state'] == $state){
+            unset(self::$pendingBackupState[$id], self::$backupStateWaitWarned[$id]);
+            return true;
         }
-        $state[$key] = $value;
+
         self::$lastFileError = null;
         if(!self::ensureDir($folder) || !self::writeFileSafely($file, (string) json_encode($state, JSON_PRETTY_PRINT))){
-            mklog(2, "Failed to save the backup state of server " . $id . ": " . (self::$lastFileError ?? "unknown error"));
+            if(!isset(self::$backupStateWaitWarned[$id])){
+                self::$backupStateWaitWarned[$id] = true;
+                mklog(2, "Failed to save the backup state of server " . $id . ", it is tried again: " . (self::$lastFileError ?? "unknown error"));
+            }
             unset(self::$backupStateCache[$file]);
-            return;
+            return false;
         }
+        unset(self::$pendingBackupState[$id], self::$backupStateWaitWarned[$id]);
         clearstatcache(true, $file);
         $stamp = self::backupStateStamp($file);
         if($stamp !== null){
             self::$backupStateCache[$file] = ['stamp' => $stamp, 'state' => $state, 'checked' => time()];
         }
+        else{
+            unset(self::$backupStateCache[$file]);
+        }
+        return true;
     }
     /**
      * A file's size, times and inode (a file replaced by writeFileSafely() is a new one), read without opening it, or null if it isn't there.
@@ -8578,6 +8633,14 @@ class mcservers{
                 unset(self::$backupStateCache[$file]);
             }
         }
+        // Values that couldn't be saved before (the backups folder couldn't be reached), tried again.
+        foreach(array_keys(self::$pendingBackupState) as $pendingId){
+            if(!isset($here[(string) $pendingId])){
+                unset(self::$pendingBackupState[$pendingId], self::$backupStateWaitWarned[$pendingId]);
+                continue;
+            }
+            self::savePendingBackupState((string) $pendingId);
+        }
         foreach($servers as $id){
             $id = (string) $id;
             $info = self::serverInfo($id);
@@ -8601,9 +8664,23 @@ class mcservers{
                 continue;
             }
 
-            $lastSlot = self::serverBackupState($id)['lastSlot'] ?? null;
+            // A quick look whether a backup is due, which doesn't touch the file most of the time.
+            $state = self::loadBackupState($id, false);
+            if($state === null){
+                continue; // can't tell just now, asked again in 30 seconds
+            }
+            if(is_int($state['lastSlot'] ?? null) && $state['lastSlot'] >= $slot){
+                continue;
+            }
+            // Due (or not seen before): decided by the file as it is now, never by a copy that could be out of date.
+            $state = self::loadBackupState($id, true);
+            if($state === null){
+                continue;
+            }
+            $lastSlot = $state['lastSlot'] ?? null;
             if(!is_int($lastSlot)){
                 self::setAutoBackupState($id, "lastSlot", $slot);
+                self::manager_note($id, 1, "Automatic backups start from the next backup time");
                 continue;
             }
             if($lastSlot >= $slot){
@@ -8616,7 +8693,7 @@ class mcservers{
             }
 
             $running = isset(self::$serverStats[$id]) && self::$serverStats[$id]['state'] !== "stopped";
-            if($settings['skipIfUnused'] && !$running && (self::serverBackupState($id)['usedSinceBackup'] ?? true) === false){
+            if($settings['skipIfUnused'] && !$running && ($state['usedSinceBackup'] ?? true) === false){
                 self::manager_note($id, 1, "Skipping the automatic backup, the server hasn't been started since its last backup");
                 continue;
             }
