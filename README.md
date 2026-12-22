@@ -101,7 +101,7 @@ Each is kept in mcserversInfo.json (name, memory), in server.properties (its "pr
 # Memory
 - **systemMemory()** gives the computer's total and available memory in MB. Linux reads /proc/meminfo. Windows tries the ffi extension (fastest, extension=ffi in php.ini), the com_dotnet extension, PowerShell and then WMIC, and sticks with the first that works. PowerShell and WMIC take around a second, so their results are kept for 10 seconds. Why it can't be read is logged, and given as **problem** by memoryOverview().
 - **memoryDiagnostics()** tries every way of reading the memory and says how each went, for finding out why it can't be read: run `mcservers::memoryDiagnostics()` in PHP-CLI.
-- **memoryOverview()** gives the total, available, the memory used by running servers (also per server) and by everything else, for the website's servers list. It must run in the communicator server, where the server manager is.
+- **memoryOverview()** gives the total, available, the memory used by running servers (also per server) and by everything else, for the website's servers list. It must run in communicator2_server, where the server manager is.
 
 # Whitelists
 Servers behind a proxy run with online-mode off, so their own `/whitelist add` uses a made-up offline UUID for a player who hasn't joined them yet, and that player is then turned away. mcservers adds players with their real UUID instead.
@@ -111,24 +111,24 @@ Servers behind a proxy run with online-mode off, so their own `/whitelist add` u
 - The manager's **whitelistSet** action does the same for a running server too, see Server manager.
 
 # Nodes
-Servers can run on more than one PC. The PC the website talks to is the main PC, and every other PC (a node) runs PHP-CLI with mcservers and its own communicator_server. Each node is fully in charge of its own servers: the main PC only keeps a map of which PC has which server id, and passes on anything the website asks about a server to the PC that has it. To the website every server looks like it is on the main PC.
-- Nodes are kept in the setting `nodes` (name => address, port, password), and the map in `nodeServers` (id => node, name, type, version, memory, so a node's servers still show while it can't be reached).
-- **saveNode(name, address, port, password)** adds or changes a node. It connects first, and refuses a node with a server id another PC already uses. Each node keeps its own communicator password, which is sent with each message to it, so the PCs don't need the same password. **removeNode(name)** forgets one (its servers stay on it). **listNodes()** gives every PC with whether it can be reached, its mcservers version and how many servers it has.
-- The website uses the communicator actions, which go through **nodeCall(action, ...args)**: an action about one server goes to the PC that has it, the servers list, memory and whitelists are gathered from every PC (each server gets a 'node' key, "" for the main PC), and everything else runs on the main PC. A server on a PC that can't be reached has the state "unreachable", and a PC that couldn't be reached isn't tried again for 15 seconds so pages don't wait on it.
+Servers can run on more than one PC. The PC the website talks to is the main PC, and every other PC (a node) runs PHP-CLI with mcservers and its own communicator2_server. Each node is fully in charge of its own servers: the main PC only keeps a map of which PC has which server id, and passes on anything the website asks about a server to the PC that has it. To the website every server looks like it is on the main PC.
+- Nodes are kept in the setting `nodes` (name => address, port (8090 by default), key: the node's communicator2 key, worked out from its password), and the map in `nodeServers` (id => node, name, type, version, memory, so a node's servers still show while it can't be reached).
+- **saveNode(name, address, port, password)** adds or changes a node. It connects first, and refuses a node with a server id another PC already uses. Each node keeps its own communicator2 password, which is never sent, so the PCs don't need the same password. Nodes saved by mcservers before 2.0.0 are carried over to communicator2 on port 8090, with the password they had for the old communicator. **removeNode(name)** forgets one (its servers stay on it). **listNodes()** gives every PC with whether it can be reached, its mcservers version and how many servers it has.
+- The website uses mcservers' communicator2 calls (mcservers.manage and so on, see communicator2Handlers()), which go through **nodeCall(action, ...args)**: an action about one server goes to the PC that has it, the servers list, memory and whitelists are gathered from every PC at the same time (each server gets a 'node' key, "" for the main PC), and everything else runs on the main PC. A server on a PC that can't be reached has the state "unreachable", and a PC that couldn't be reached isn't tried again for 15 seconds so pages don't wait on it.
 - **createServerOn(node, version, serverData)** makes a server on a PC ("" for the main PC) with the lowest id no PC uses, so ids stay unique across all of them. **serverNode(id)** says where a server is.
 - **nodeFiles(node, op, path, contents)** lists, reads or writes a file on a PC, for the website's file viewer.
 - The main PC waits while a node does a slow action, such as making or updating a server, the same as it does for its own servers.
 - A proxy can send players to servers on any PC, see Proxies. Servers can be moved between PCs, see Moving servers.
-- The communicator doesn't encrypt anything, passwords included, so keep the PCs on one network or connect them with a VPN.
+- communicator2 encrypts the connections between PCs (with the sodium extension) and never sends the password.
 
 # Moving servers
 A stopped server can be moved to another PC with **moveServer(id, to)** (to is a node's name, "" for the main PC), which the main PC does, one server at a time. **moveStatus(id)** gives how it is going, see moveJobSummary().
-- A background PHP-CLI process on the main PC (moveWorker) copies the server's files from the PC it is on to the new one, in pieces of up to 8 MB through the communicators (small files go many to a request). Each piece is a short request, so every PC keeps answering while a server moves, and no other ports are used. The main PC's own side is read or written by the process itself. Pieces are 1 MB when the other PC has mcservers before 1.37.0 or communicator before 1.10.1. Each piece is checked with its MD5 when it arrives, and every file's modified time is kept.
+- A background PHP-CLI process on the main PC (moveWorker) has the PC the server is on send its files (mcservers.moveSend) to the new one (mcservers.moveReceive) as a communicator2 stream, passing it straight on when neither is the main PC. The main PC's own side is read or written by the process itself. Every PC keeps answering other calls while a server moves, and no other ports are used. Each file is checked with xxh128 when it arrives, and keeps its modified time. Symbolic links (linked mods or plugins) aren't moved.
 - While it moves, its PC won't start or back it up (it has a mcservers-moving.json lock file), and the main PC won't change it. Servers show the state "moving".
 - Once every file has arrived it is moved out of the way on its old PC and put in place on the new one, then deleted from the old PC. Its backups stay on the old PC (in its backups folder), so there are always backups of it somewhere, and its new PC makes its new ones. Its automatic backup state (backupState.json) goes with it, so it isn't due a backup straight away, and so does whether it starts with PHP-CLI (mainServers).
 - Proxies that send players to it, or all of its servers if it is a proxy, are given its new address, and its server-ip is set for where its proxies now are.
 - If anything fails before it is in place on the new PC it is put back, and what was copied is deleted. If the moving process stops part way, the main PC's manager starts it again to put the server back (or to finish deleting it from its old PC). Partly copied servers that couldn't be deleted (such as when the new PC went offline) are deleted by that PC after 6 hours.
-- The PC receiving a server needs communicator_server 1.19.2 or newer: older versions keep every piece in memory until PHP-CLI is restarted. communicator 1.10.1 or newer on the PCs makes it faster, and lets it use 8 MB pieces. Moves use the moving folder inside the servers folder.
+- Both PCs need mcservers 2.0.0 or newer. Moves use the moving folder inside the servers folder.
 
 # Commands
 All commands start with "mcservers", some functionality is only available through function calls or the website package.
@@ -380,8 +380,8 @@ Example for servers from papermc:
 <br>
 
 # Server manager
-The server manager is the process that runs inside communicator_server to run and keep track of every aspect of every minecraft server.
-The commands are sent via manage() function or using communicator_client customAction with package mcservers, action manage, and the server id, manage command, and extra set as args 0, 1 and 2.
+The server manager is the process that runs inside communicator2_server to run and keep track of every aspect of every minecraft server.
+The commands are sent via manage() function or with the communicator2 call mcservers.manage, with the server id, manage command, and extra as its arguments.
 The managers response will be an array with a success set, which is a boolean indicating success in running the command, there is sometimes an error string set which can contain a reason for a false success.
 
 ## Commands

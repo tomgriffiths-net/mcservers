@@ -2048,7 +2048,7 @@ class mcservers{
     }
     //Server status
     /**
-     * Gets a servers status from communicator / server manager.
+     * Gets a servers status from the server manager (in communicator2_server).
      *
      * @param string $id The id of the server.
      * @return array|false The manager stats of the server.
@@ -2159,10 +2159,10 @@ class mcservers{
             return false;
         }
 
-        $result = communicator_client::customAction("mcservers", "manage", [$id, $action, $extra]);
+        $result = communicator2::call("mcservers.manage", [$id, $action, $extra], timeout: 900, error: $error);
 
         if(!is_array($result)){
-            mklog(2, "Manager error: Failed to contact manager");
+            mklog(2, "Manager error: Failed to contact manager" . ($error !== null ? ": " . $error : ""));
             return false;
         }
 
@@ -2173,14 +2173,13 @@ class mcservers{
         return $result;
     }
 
-    //Run by communicator
+    //Run by communicator2_server
     /**
      * @internal
      */
     public static function manager_start():void{
-        $backtrace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 3);
-        if(!isset($backtrace[2]['class']) || $backtrace[2]['class'] !== "communicator_server"){
-            mklog(1, 'You cannot call manager_start outside of communicator_server');
+        if(!self::inManager()){
+            mklog(1, 'You cannot call manager_start outside of communicator2_server');
             return;
         }
 
@@ -2199,9 +2198,8 @@ class mcservers{
      * @internal
      */
     public static function manager_repeat():void{
-        $backtrace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 3);
-        if(!isset($backtrace[2]['class']) || $backtrace[2]['class'] !== "communicator_server"){
-            mklog(1, 'You cannot call manager_repeat outside of communicator_server');
+        if(!self::inManager()){
+            mklog(1, 'You cannot call manager_repeat outside of communicator2_server');
             return;
         }
 
@@ -2247,9 +2245,8 @@ class mcservers{
      * @internal
      */
     public static function manager_stop():void{
-        $backtrace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 3);
-        if(!isset($backtrace[2]['class']) || $backtrace[2]['class'] !== "communicator_server"){
-            mklog(1, 'You cannot call manager_stop outside of communicator_server');
+        if(!self::inManager()){
+            mklog(1, 'You cannot call manager_stop outside of communicator2_server');
             return;
         }
 
@@ -2288,220 +2285,79 @@ class mcservers{
         }
     }
     /**
+     * Whether this is the server manager: code running inside this PC's communicator2_server, which keeps the servers.
+     */
+    private static function inManager():bool{
+        return class_exists('communicator2_server', false) && communicator2_server::isServing();
+    }
+    /**
+     * The server manager's jobs in communicator2_server.
      * @internal
      */
-    public static function communicatorServerThingsToDo():array{
+    public static function communicator2Tasks():array{
         return [
-            [
-                "type" => "startup",
-                "function" => 'mcservers::manager_start()'
-            ],
-            [
-                "type" => "repeat",
-                "interval" => 5,
-                "function" => 'mcservers::manager_repeat()'
-            ],
-            [
-                "type" => "shutdown",
-                "function" => 'mcservers::manager_stop()'
-            ],
+            ['type' => "startup", 'call' => [self::class, 'manager_start']],
+            ['type' => "repeat", 'interval' => 5, 'call' => [self::class, 'manager_repeat']],
+            ['type' => "shutdown", 'call' => [self::class, 'manager_stop']],
         ];
     }
     /**
+     * The calls mcservers answers in communicator2_server, as mcservers.<name>. Most go through nodeCall(), which runs them here
+     * or on the PC that has the server, see NODE_ROUTES.
      * @internal
      */
-    public static function communicatorServerActions():array{
+    public static function communicator2Handlers():array{
+        $node = fn(string $action) => fn(mixed ...$args) => self::nodeCall($action, ...$args);
         return [
-            "manage" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["manage", "--0", "--1", "--2"],
-                "defArgs" => [2 => null]
-            ],
-            "getManagerStates" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["getManagerStates", "--0"],
-                "defArgs" => [0 => false]
-            ],
-            "listVersions" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["listVersions", "--0", "--1", "--2", "--3"],
-                "defArgs" => [1 => null, 2 => null, 3 => false]
-            ],
-            "listSpecialVersions" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["listSpecialVersions", "--0", "--1", "--2"],
-                "defArgs" => [2 => null]
-            ],
-            "listChannels" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["listChannels", "--0"]
-            ],
-            "whitelists" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["whitelists"]
-            ],
-            "commonSettings" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["commonSettings", "--0"]
-            ],
-            "memoryOverview" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["memoryOverview"]
-            ],
-            "backupOverview" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["backupOverview", "--0"]
-            ],
-            "setAutoBackupSettings" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["setAutoBackupSettings", "--0", "--1"]
-            ],
-            "deleteBackup" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["deleteBackup", "--0", "--1"]
-            ],
-            "setBackupStorage" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["setBackupStorage", "--0", "--1", "--2"]
-            ],
-            "lookupPlayer" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["lookupPlayer", "--0"]
-            ],
-            "serverInfo" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["serverInfo", "--0"]
-            ],
-            "serverDir" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["serverDir", "--0"],
-                "defArgs" => [0 => ""]
-            ],
-            "deleteServer" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["deleteServer", "--0", true]
-            ],
-            "deleteServerResult" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["deleteServerResult", "--0"]
-            ],
-            "createServer" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["createServer", "--0", "--1"],
-                "defArgs" => [0 => [], 1 => []]
-            ],
-            "updateServer" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["updateServer", "--0", "--1", "--2"],
-                "defArgs" => [1 => [], 2 => false]
-            ],
-            "whatIsTheStartCommand" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["whatIsTheStartCommand", "--0"]
-            ],
-            "serverPropertiesFileInfo" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["serverPropertiesFileInfo"]
-            ],
-            "parseServerPropertiesFile" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["parseServerPropertiesFile", "--0"]
-            ],
-            "writeServerPropertiesFile" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["writeServerPropertiesFile", "--0", "--1"]
-            ],
-            "listContents" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["listContents", "--0", "--1"]
-            ],
-            "contentUpdates" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["contentUpdates", "--0", "--1"]
-            ],
-            "updateContent" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["updateContent", "--0", "--1", "--2", "--3"],
-                "defArgs" => [3 => false]
-            ],
-            "deleteContent" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["deleteContent", "--0", "--1", "--2"]
-            ],
-            "linkContent" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["linkContent", "--0", "--1", "--2", "--3"]
-            ],
-            "unlinkContent" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["unlinkContent", "--0", "--1", "--2"]
-            ],
-            "addModrinthContentToServer" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["addModrinthContentToServer", "--0", "--1", "--2", "--3"]
-            ],
-            "editServerPropertiesFile" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["editServerPropertiesFile", "--0", "--1"]
-            ],
-            "createServerOn" => [
-                "function" => "mcservers::createServerOn",
-                "args" => ["--0", "--1", "--2"]
-            ],
-            "creationStatus" => [
-                "function" => "mcservers::creationStatusOn",
-                "args" => ["--0"]
-            ],
-            "listRetiredServers" => [
-                "function" => "mcservers::listRetiredServers",
-                "args" => []
-            ],
-            "deleteRetiredBackups" => [
-                "function" => "mcservers::deleteRetiredBackups",
-                "args" => ["--0"]
-            ],
-            "freeRetiredId" => [
-                "function" => "mcservers::freeRetiredId",
-                "args" => ["--0"]
-            ],
-            "recommendedSpecialVersion" => [
-                "function" => "mcservers::nodeCall",
-                "args" => ["recommendedSpecialVersion", "--0", "--1"]
-            ],
-            "nodeLocal" => [
-                "function" => "mcservers::nodeLocal",
-                "args" => ["--0", "--1"]
-            ],
-            "listNodes" => [
-                "function" => "mcservers::listNodes",
-                "args" => []
-            ],
-            "moveServer" => [
-                "function" => "mcservers::moveServer",
-                "args" => ["--0", "--1"]
-            ],
-            "moveStatus" => [
-                "function" => "mcservers::moveStatus",
-                "args" => ["--0"],
-                "defArgs" => [0 => ""]
-            ],
-            "saveNode" => [
-                "function" => "mcservers::saveNode",
-                "args" => ["--0", "--1", "--2", "--3"]
-            ],
-            "removeNode" => [
-                "function" => "mcservers::removeNode",
-                "args" => ["--0"]
-            ],
-            "serverNode" => [
-                "function" => "mcservers::serverNode",
-                "args" => ["--0"]
-            ],
-            "nodeFiles" => [
-                "function" => "mcservers::nodeFiles",
-                "args" => ["--0", "--1", "--2", "--3"],
-                "defArgs" => [3 => null]
-            ],
+            'manage' => fn(mixed $id, mixed $action, mixed $extra=null) => self::nodeCall("manage", $id, $action, $extra),
+            'getManagerStates' => fn(mixed $checkSettings=false) => self::nodeCall("getManagerStates", $checkSettings),
+            'listVersions' => fn(mixed $type, mixed $a=null, mixed $b=null, mixed $c=false) => self::nodeCall("listVersions", $type, $a, $b, $c),
+            'listSpecialVersions' => fn(mixed $type, mixed $version, mixed $channel=null) => self::nodeCall("listSpecialVersions", $type, $version, $channel),
+            'listChannels' => fn(mixed $type) => self::nodeCall("listChannels", $type),
+            'whitelists' => fn() => self::nodeCall("whitelists"),
+            'commonSettings' => fn(mixed $id) => self::nodeCall("commonSettings", $id),
+            'memoryOverview' => fn() => self::nodeCall("memoryOverview"),
+            'backupOverview' => fn(mixed $id) => self::nodeCall("backupOverview", $id),
+            'setAutoBackupSettings' => fn(mixed $id, mixed $settings) => self::nodeCall("setAutoBackupSettings", $id, $settings),
+            'deleteBackup' => fn(mixed $id, mixed $name) => self::nodeCall("deleteBackup", $id, $name),
+            'setBackupStorage' => fn(mixed $id, mixed $name, mixed $storage) => self::nodeCall("setBackupStorage", $id, $name, $storage),
+            'lookupPlayer' => fn(mixed $player) => self::nodeCall("lookupPlayer", $player),
+            'serverInfo' => fn(mixed $id) => self::nodeCall("serverInfo", $id),
+            'serverDir' => fn(mixed $id="") => self::nodeCall("serverDir", $id),
+            'deleteServer' => fn(mixed $id) => self::nodeCall("deleteServer", $id, true),
+            'deleteServerResult' => fn(mixed $id) => self::nodeCall("deleteServerResult", $id),
+            'createServer' => fn(mixed $version=[], mixed $serverData=[]) => self::nodeCall("createServer", $version, $serverData),
+            'updateServer' => fn(mixed $id, mixed $version=[], mixed $force=false) => self::nodeCall("updateServer", $id, $version, $force),
+            'whatIsTheStartCommand' => fn(mixed $id) => self::nodeCall("whatIsTheStartCommand", $id),
+            'serverPropertiesFileInfo' => fn() => self::nodeCall("serverPropertiesFileInfo"),
+            'parseServerPropertiesFile' => fn(mixed $id) => self::nodeCall("parseServerPropertiesFile", $id),
+            'writeServerPropertiesFile' => fn(mixed $id, mixed $properties) => self::nodeCall("writeServerPropertiesFile", $id, $properties),
+            'listContents' => fn(mixed $id, mixed $type) => self::nodeCall("listContents", $id, $type),
+            'contentUpdates' => fn(mixed $id, mixed $type) => self::nodeCall("contentUpdates", $id, $type),
+            'updateContent' => fn(mixed $id, mixed $type, mixed $file, mixed $force=false) => self::nodeCall("updateContent", $id, $type, $file, $force),
+            'deleteContent' => fn(mixed $id, mixed $type, mixed $file) => self::nodeCall("deleteContent", $id, $type, $file),
+            'linkContent' => fn(mixed $id, mixed $type, mixed $file, mixed $project) => self::nodeCall("linkContent", $id, $type, $file, $project),
+            'unlinkContent' => fn(mixed $id, mixed $type, mixed $file) => self::nodeCall("unlinkContent", $id, $type, $file),
+            'addModrinthContentToServer' => fn(mixed $id, mixed $project, mixed $version, mixed $type) => self::nodeCall("addModrinthContentToServer", $id, $project, $version, $type),
+            'editServerPropertiesFile' => fn(mixed $id, mixed $changes) => self::nodeCall("editServerPropertiesFile", $id, $changes),
+            'recommendedSpecialVersion' => fn(mixed $type, mixed $version) => self::nodeCall("recommendedSpecialVersion", $type, $version),
+            'createServerOn' => fn(mixed $nodeName, mixed $version, mixed $serverData) => self::createServerOn($nodeName, $version, $serverData),
+            'creationStatus' => fn(mixed $id) => self::creationStatusOn($id),
+            'listRetiredServers' => fn() => self::listRetiredServers(),
+            'deleteRetiredBackups' => fn(mixed $id) => self::deleteRetiredBackups($id),
+            'freeRetiredId' => fn(mixed $id) => self::freeRetiredId($id),
+            'listNodes' => fn() => self::listNodes(),
+            'moveServer' => fn(mixed $id, mixed $to) => self::moveServer($id, $to),
+            'moveStatus' => fn(mixed $id="") => self::moveStatus($id),
+            'saveNode' => fn(mixed $nodeName, mixed $address, mixed $port, mixed $password) => self::saveNode($nodeName, $address, $port, $password),
+            'removeNode' => fn(mixed $nodeName) => self::removeNode($nodeName),
+            'serverNode' => fn(mixed $id) => self::serverNode($id),
+            'nodeFiles' => fn(mixed $nodeName, mixed $operation, mixed $path, mixed $contents=null) => self::nodeFiles($nodeName, $operation, $path, $contents),
+            // What the main PC sends to a node, see nodeForward().
+            'nodeLocal' => fn(mixed $action, mixed $args) => self::nodeLocal($action, $args),
+            // Moving a server: its files are sent as a stream by the PC it's on and received by the one it moves to, see moveWorker().
+            'moveSend' => fn(mixed $id, mixed $token) => self::moveSend($id, $token),
+            'moveReceive' => ['call' => fn(mixed $id, mixed $token) => self::moveReceive($id, $token), 'receives' => true],
         ];
     }
 
@@ -2510,12 +2366,9 @@ class mcservers{
      * @internal
      */
     public static function manager_run(string $id, string $action, mixed $extra=null):array{
-        $backtrace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 3);
-        if(!isset($backtrace[2]['class']) || $backtrace[2]['class'] !== "communicator_server"){
-            if(!self::$bypassCommunicatorRunRequrement){
-                mklog(1, 'You cannot call manager_repeat outside of communicator_server');
-                return [];
-            }
+        if(!self::inManager() && !self::$bypassCommunicatorRunRequrement){
+            mklog(1, 'You cannot call manager_run outside of communicator2_server');
+            return [];
         }
         if(!self::validateId($id, false)){
             return [
@@ -3964,7 +3817,7 @@ class mcservers{
         return substr($command, 0, -1);
     }
 
-    //run by client through communicator
+    //run by client through communicator2
     public static function manager_getServerStates(bool $checkSettings=false):array|false{
         $allServers = self::allServers();
         if(!is_array($allServers)){
@@ -4012,16 +3865,16 @@ class mcservers{
 
     //Nodes
     /*
-     * Other PCs (nodes) can run their own servers: each runs PHP-CLI with mcservers and communicator_server, and is fully in charge of its own servers.
+     * Other PCs (nodes) can run their own servers: each runs PHP-CLI with mcservers and communicator2_server, and is fully in charge of its own servers.
      * The main PC, the one the website talks to, has a list of the nodes and a map of which server id is on which node.
-     * Communicator actions (see communicatorServerActions) go through nodeCall(), which runs them here or forwards them to the node that has the server.
+     * The calls (see communicator2Handlers) go through nodeCall(), which runs them here or forwards them to the node that has the server.
      * A node is an ordinary mcservers install, it doesn't know it is one.
      */
     private static $nodeStatus = [];
     private static $forMainPc = false; // Running an action the main PC sent, see nodeLocal()
 
     /**
-     * How each communicator action is handled when there are nodes: [the local function, route].
+     * How each call is handled when there are nodes: [the local function, route].
      * Routes: "id" (the first argument is a server id: run where that server is), "merge" (run on every PC and combine the results), "local" (only on the main PC).
      */
     private const NODE_ROUTES = [
@@ -4072,12 +3925,10 @@ class mcservers{
         'moveLock' => ['moveLock', 'local'],
         'moveUnlock' => ['moveUnlock', 'local'],
         'moveList' => ['moveList', 'local'],
-        'moveRead' => ['moveRead', 'local'],
         'moveDetach' => ['moveDetach', 'local'],
         'moveReattach' => ['moveReattach', 'local'],
         'moveCleanup' => ['moveCleanup', 'local'],
         'moveBegin' => ['moveBegin', 'local'],
-        'moveWrite' => ['moveWrite', 'local'],
         'moveAttach' => ['moveAttach', 'local'],
         'moveAbort' => ['moveAbort', 'local'],
     ];
@@ -4087,8 +3938,8 @@ class mcservers{
     private const NODE_SLOW_ACTIONS = ['createServer', 'updateServer', 'deleteServer', 'deleteServerResult', 'addModrinthContentToServer', 'contentUpdates', 'updateContent', 'linkContent', 'deleteContent'];
 
     /**
-     * Runs a communicator action here or on the node that has the server. See NODE_ROUTES.
-     * @internal Called by communicator_server for the actions in communicatorServerActions().
+     * Runs a call here or on the node that has the server. See NODE_ROUTES.
+     * @internal Called by communicator2_server for the calls in communicator2Handlers().
      */
     public static function nodeCall(string $action, mixed ...$args):mixed{
         $route = self::NODE_ROUTES[$action] ?? null;
@@ -4171,7 +4022,7 @@ class mcservers{
     }
     /**
      * Runs an action's local function, with what the main PC sent. Nodes get every forwarded action through this.
-     * @internal Called by communicator_server for the nodeLocal action.
+     * @internal Called by communicator2_server for mcservers.nodeLocal.
      */
     public static function nodeLocal(string $action, array $args):mixed{
         $route = self::NODE_ROUTES[$action] ?? null;
@@ -4189,7 +4040,7 @@ class mcservers{
     }
     private static function nodeRunLocal(string $function, array $args):mixed{
         if($function === "manager_run"){
-            // manager_run only accepts calls from communicator_server, which this is, one step removed.
+            // manager_run only accepts calls from the server manager, which this is, one step removed.
             self::$bypassCommunicatorRunRequrement = true;
             try{
                 return self::manager_run(...$args);
@@ -4202,11 +4053,35 @@ class mcservers{
     }
 
     /**
-     * The nodes this PC sends actions to: name => ['address', 'port', 'password' (base64, as the communicator stores it)].
+     * The nodes this PC sends actions to: name => ['address', 'port', 'key' (the node's communicator2 key, hex)].
      */
     public static function nodes():array{
         $nodes = settings::read('nodes');
-        return is_array($nodes) ? $nodes : [];
+        if(!is_array($nodes)){
+            return [];
+        }
+        // Saved by mcservers before 2.0.0 with the old communicator's password (base64): carried over to communicator2 on its port,
+        // as long as the node's communicator2 password is the same as its old communicator password.
+        $changed = false;
+        foreach($nodes as $nodeName => $node){
+            if(is_array($node) && !isset($node['key'])){
+                $password = base64_decode((string) ($node['password'] ?? ""), true);
+                $node['key'] = is_string($password) && $password !== "" && class_exists('communicator2') ? bin2hex(communicator2::keyFromPassword($password)) : "";
+                $node['port'] = 8090;
+                unset($node['password']);
+                $nodes[$nodeName] = $node;
+                $changed = true;
+            }
+        }
+        if($changed){
+            if(settings::set('nodes', $nodes, true)){
+                mklog(1, "The nodes were carried over to communicator2, on port 8090 with the password they had for the old communicator. Change them on the Nodes page if that's not right");
+            }
+            else{
+                mklog(2, "Failed to save the nodes carried over to communicator2");
+            }
+        }
+        return $nodes;
     }
     /**
      * Which node a server is on, or null if it is on this PC (or unknown).
@@ -4252,103 +4127,85 @@ class mcservers{
         }
         // A PC that couldn't be reached isn't tried again for a while, so pages don't wait on it every time.
         $status = self::$nodeStatus[$nodeName] ?? null;
-        if(is_array($status) && !$status['up'] && microtime(true) - $status['checked'] < 15){
-            return ['success' => false, 'result' => null, 'error' => $nodeName . " couldn't be reached: " . $status['error']];
+        if(is_array($status) && !$status['up'] && microtime(true) - $status['checked'] < ($status['wait'] ?? 15)){
+            return ['success' => false, 'result' => null, 'error' => $status['error']];
+        }
+        $target = self::nodeTarget($node);
+        if(is_string($target)){
+            return ['success' => false, 'result' => null, 'error' => $nodeName . ": " . $target];
         }
 
-        $timeout = in_array($action, self::NODE_SLOW_ACTIONS, true) ? 900 : 60;
-        $response = self::nodeRequest($node, [
-            'type' => "custom",
-            'payload' => ['package' => "mcservers", 'action' => "nodeLocal", 'args' => [$action, array_values($args)]]
-        ], $timeout);
-
-        if($response === null || !is_array($response) || !isset($response['success'])){
-            $error = is_string($response) ? $response : "No answer";
-            self::$nodeStatus[$nodeName] = ['up' => false, 'checked' => microtime(true), 'error' => $error];
-            mklog(2, "PC " . $nodeName . " couldn't be reached: " . $error);
-            return ['success' => false, 'result' => null, 'error' => $nodeName . " couldn't be reached: " . $error];
-        }
-        self::$nodeStatus[$nodeName] = ['up' => true, 'checked' => microtime(true), 'error' => ""];
-        if(!$response['success']){
-            $error = (string) ($response['error'] ?? "unknown error");
-            if(str_contains($error, "nodeLocal")){
-                $error = "it needs mcservers 1.31.0 or newer";
-            }
-            return ['success' => false, 'result' => null, 'error' => $nodeName . ": " . $error];
-        }
-        return ['success' => true, 'result' => $response['result'] ?? null, 'error' => ""];
+        $timeout = in_array($action, self::NODE_SLOW_ACTIONS, true) ? 900.0 : 60.0;
+        $result = communicator2::call("mcservers.nodeLocal", [$action, array_values($args)], $target[0], $target[1], $target[2], $error, $timeout);
+        return self::nodeResult($nodeName, $result, $error);
     }
     /**
-     * Sends a communicator request with a node's own password, the same way communicator_client does with this PC's password.
-     *
-     * @return array|string|null The node's response, or an error message.
+     * Where a node's calls go: [address, port, key], or why it can't be called.
      */
-    private static function nodeRequest(array $node, array $data, int $timeout):array|string|null{
-        if(!class_exists('communicator') || !function_exists('socket_create')){
-            return "the communicator package or sockets extension isn't loaded";
+    private static function nodeTarget(array $node):array|string{
+        $key = (string) ($node['key'] ?? "");
+        if(strlen($key) !== 64 || !ctype_xdigit($key)){
+            return "its communicator2 password isn't saved, enter it on the Nodes page";
         }
         $address = (string) ($node['address'] ?? "");
-        $ip = filter_var($address, FILTER_VALIDATE_IP) ? $address : gethostbyname($address);
-        if(!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)){
-            return "its address " . $address . " couldn't be found";
+        if($address === ""){
+            return "it has no address";
         }
-        $socketError = "";
-        $socket = communicator::connect($ip, (int) ($node['port'] ?? 8080), 3, $socketError);
-        if($socket === null){
-            return $socketError !== "" ? $socketError : "couldn't connect";
-        }
-        // Without these a node that stops answering part way through would hold this PC up for ever.
-        socket_set_option($socket, SOL_SOCKET, SO_RCVTIMEO, ['sec' => $timeout, 'usec' => 0]);
-        socket_set_option($socket, SOL_SOCKET, SO_SNDTIMEO, ['sec' => 30, 'usec' => 0]);
-
-        $data['version'] = 4;
-        $message = json_encode([
-            'name' => communicator::getName(),
-            'password' => (string) ($node['password'] ?? ""),
-            'time' => time(),
-            'data' => $data
-        ]);
-        if(!is_string($message)){
-            communicator::close($socket);
-            return "the request couldn't be encoded";
-        }
-        if(!self::socketSend($socket, base64_encode($message))){
-            communicator::close($socket);
-            return "the request couldn't be sent";
-        }
-        $reply = communicator::receive($socket);
-        communicator::close($socket);
-        if(!is_string($reply) || $reply === ""){
-            return "no answer, check its communicator password and that this PC's name isn't blocked there";
-        }
-
-        $reply = json_decode((string) base64_decode($reply, true), true);
-        if(!is_array($reply) || !isset($reply['data'])){
-            return "an unreadable answer";
-        }
-        // The node answers with its own password, which shows it is the PC it should be.
-        if(($reply['password'] ?? null) !== ($node['password'] ?? "")){
-            return "it answered with a different password";
-        }
-        return is_array($reply['data']) ? $reply['data'] : "an unreadable answer";
+        return [$address, (int) ($node['port'] ?? 8090), $key];
     }
-
     /**
-     * Sends a message the way communicator::send does, without copying the rest of the message for every part sent, which is slow for large messages.
+     * What a node's call came to, as nodeForward() gives it. A node that couldn't be reached is remembered for a moment, see nodeForward().
      */
-    private static function socketSend(Socket $socket, string $data):bool{
-        $length = strlen($data);
-        if(!socket_write($socket, (string) $length, 20) || socket_read($socket, 2, PHP_BINARY_READ) !== "OK"){
-            return false;
+    private static function nodeResult(string $nodeName, mixed $result, ?string $error):array{
+        if($error === null){
+            self::$nodeStatus[$nodeName] = ['up' => true, 'checked' => microtime(true), 'error' => ""];
+            return ['success' => true, 'result' => $result, 'error' => ""];
         }
-        for($sent = 0; $sent < $length; ){
-            $written = socket_write($socket, substr($data, $sent, 65536));
-            if(!$written){
-                return false;
+        // The node answered, but with an error: an mcservers too old to know the call, or an argument it didn't take.
+        if(str_contains($error, "unknown call")){
+            return ['success' => false, 'result' => null, 'error' => $nodeName . ": it needs mcservers 2.0.0 or newer"];
+        }
+        if(str_contains($error, "Argument #") || str_contains($error, "must be of type")){
+            return ['success' => false, 'result' => null, 'error' => $nodeName . ": " . $error];
+        }
+        // A wrong password isn't tried again for 5 minutes (or until the node is saved again): communicator2_server turns away
+        // an address that gets it wrong 5 times in 10 minutes, which would also stop this PC reaching it once the password is right.
+        $wrongPassword = str_contains($error, "wrong password");
+        $error = $wrongPassword ? $nodeName . ": the communicator2 password saved for it is wrong, change it on the Nodes page" : $nodeName . " couldn't be reached: " . $error;
+        self::$nodeStatus[$nodeName] = ['up' => false, 'checked' => microtime(true), 'error' => $error, 'wait' => $wrongPassword ? 300 : 15];
+        mklog(2, $error);
+        return ['success' => false, 'result' => null, 'error' => $error];
+    }
+    /**
+     * Sends the same action to every node at once (they work on it at the same time), skipping those that couldn't be reached a moment ago.
+     *
+     * @return array node name => nodeForward()'s result.
+     */
+    private static function nodeForwardAll(string $action, array $args):array{
+        $results = [];
+        $calls = [];
+        foreach(self::nodes() as $nodeName => $node){
+            $nodeName = (string) $nodeName;
+            $status = self::$nodeStatus[$nodeName] ?? null;
+            if(is_array($status) && !$status['up'] && microtime(true) - $status['checked'] < ($status['wait'] ?? 15)){
+                $results[$nodeName] = ['success' => false, 'result' => null, 'error' => $status['error']];
+                continue;
             }
-            $sent += $written;
+            $target = is_array($node) ? self::nodeTarget($node) : "it isn't saved properly";
+            if(is_string($target)){
+                $results[$nodeName] = ['success' => false, 'result' => null, 'error' => $nodeName . ": " . $target];
+                continue;
+            }
+            $calls[$nodeName] = ["mcservers.nodeLocal", [$action, array_values($args)], $target[0], $target[1], $target[2]];
         }
-        return socket_read($socket, 2, PHP_BINARY_READ) === "OK";
+        if($calls !== []){
+            $answers = communicator2::callMany($calls, $errors, in_array($action, self::NODE_SLOW_ACTIONS, true) ? 900.0 : 60.0);
+            foreach($answers as $nodeName => $answer){
+                $results[(string) $nodeName] = self::nodeResult((string) $nodeName, $answer, $errors[$nodeName] ?? null);
+            }
+        }
+        // In the order the nodes are saved.
+        return array_replace(array_intersect_key(array_fill_keys(array_map('strval', array_keys(self::nodes())), null), $results), $results);
     }
     /**
      * Runs a "merge" action on this PC and every node, combining the results.
@@ -4357,10 +4214,11 @@ class mcservers{
         $local = self::nodeRunLocal($function, $args);
         $nodes = self::nodes();
 
+        $forwarded = $nodes === [] ? [] : self::nodeForwardAll($action, $args);
         if($action === "memoryOverview"){
-            $all = [array_merge(['node' => "", 'label' => "This PC (" . (class_exists('communicator') ? communicator::getName() : "main") . ")", 'reachable' => true], is_array($local) ? $local : [])];
+            $all = [array_merge(['node' => "", 'label' => "This PC (" . self::thisPcName() . ")", 'reachable' => true], is_array($local) ? $local : [])];
             foreach($nodes as $nodeName => $node){
-                $result = self::nodeForward((string) $nodeName, $action, $args);
+                $result = $forwarded[(string) $nodeName];
                 $all[] = array_merge(['node' => (string) $nodeName, 'label' => (string) $nodeName, 'reachable' => $result['success'], 'error' => $result['error']], is_array($result['result']) ? $result['result'] : []);
             }
             return ['nodes' => $all];
@@ -4374,7 +4232,7 @@ class mcservers{
         $map = self::nodeServerMap();
         foreach($nodes as $nodeName => $node){
             $nodeName = (string) $nodeName;
-            $result = self::nodeForward($nodeName, $action, $args);
+            $result = $forwarded[$nodeName];
             if(!$result['success'] || !is_array($result['result'])){
                 if($action === "getManagerStates"){
                     // Servers on a PC that can't be reached are still listed, as they were last seen.
@@ -4789,7 +4647,7 @@ class mcservers{
     }
     /**
      * Makes a server in the background, for types made with an installer: a separate PHP-CLI process (createWorker()) runs
-     * createServer(), so the server manager and communicator carry on while the installer runs. Until it has finished the server is
+     * createServer(), so the server manager and communicator2_server carry on while the installer runs. Until it has finished the server is
      * listed by getManagerStates with the state "installing", and creationStatus() says how it is going.
      * @internal Use createServerOn(), which picks an id no PC uses.
      *
@@ -4897,7 +4755,7 @@ class mcservers{
     }
     /**
      * creationStatus() of a server on any PC. A server a node failed to make is forgotten, so its id can be used again.
-     * @internal Called by communicator_server for the creationStatus action.
+     * @internal Called by communicator2_server for mcservers.creationStatus.
      */
     public static function creationStatusOn(string $id):array{
         $result = self::nodeCall("creationStatus", $id);
@@ -4992,13 +4850,13 @@ class mcservers{
      */
     public static function nodeHello():array{
         $info = json::readFile('packages/mcservers/information.json');
-        $communicatorServer = json::readFile('packages/communicator_server/information.json');
-        $communicator = json::readFile('packages/communicator/information.json');
+        $communicatorServer = json::readFile('packages/communicator2_server/information.json');
+        $communicator = json::readFile('packages/communicator2/information.json');
         return [
             'mcservers' => is_array($info) ? (string) ($info['version'] ?? "") : "",
-            'communicatorServer' => is_array($communicatorServer) ? (string) ($communicatorServer['version'] ?? "") : "",
-            'communicator' => is_array($communicator) ? (string) ($communicator['version'] ?? "") : "",
-            'name' => class_exists('communicator') ? communicator::getName() : "",
+            'communicator2Server' => is_array($communicatorServer) ? (string) ($communicatorServer['version'] ?? "") : "",
+            'communicator2' => is_array($communicator) ? (string) ($communicator['version'] ?? "") : "",
+            'name' => self::thisPcName(),
             'os' => PHP_OS_FAMILY,
             'servers' => array_map('strval', self::allServers() ?: [])
         ];
@@ -5022,8 +4880,14 @@ class mcservers{
             'servers' => count($self['servers'])
         ]];
         foreach(self::nodes() as $nodeName => $node){
-            unset(self::$nodeStatus[$nodeName]);
-            $result = self::nodeForward((string) $nodeName, "nodeHello", []);
+            // Asked again each time, except one whose password was wrong a moment ago, see nodeResult().
+            if((self::$nodeStatus[$nodeName]['wait'] ?? 15) <= 15){
+                unset(self::$nodeStatus[$nodeName]);
+            }
+        }
+        $hellos = self::nodeForwardAll("nodeHello", []);
+        foreach(self::nodes() as $nodeName => $node){
+            $result = $hellos[(string) $nodeName];
             $hello = $result['success'] && is_array($result['result']) ? $result['result'] : null;
             $list[] = [
                 'name' => (string) $nodeName,
@@ -5042,7 +4906,7 @@ class mcservers{
     /**
      * Adds a node, or changes one with the same name. It must be reachable with the password given, and its servers can't use ids another PC uses.
      *
-     * @param string $password The node's communicator password as typed, "" to keep the saved one when changing a node.
+     * @param string $password The node's communicator2 password as typed, "" to keep the saved one when changing a node. Only a key worked out from it is saved.
      * @return array ['success' => bool, 'error' => string, 'servers' => the ids of its servers].
      */
     public static function saveNode(string $nodeName, string $address, int $port, string $password):array{
@@ -5060,18 +4924,20 @@ class mcservers{
         }
         $nodes = self::nodes();
         if($password === ""){
-            if(!isset($nodes[$nodeName])){
-                return $fail("Enter the communicator password of " . $nodeName);
+            if(!is_string($nodes[$nodeName]['key'] ?? null) || $nodes[$nodeName]['key'] === ""){
+                return $fail("Enter the communicator2 password of " . $nodeName);
             }
-            $encoded = (string) $nodes[$nodeName]['password'];
+            $key = $nodes[$nodeName]['key'];
         }
         else{
-            $encoded = base64_encode($password);
+            $key = bin2hex(communicator2::keyFromPassword($password));
         }
-        $node = ['address' => $address, 'port' => $port, 'password' => $encoded];
+        $node = ['address' => $address, 'port' => $port, 'key' => $key];
 
         unset(self::$nodeStatus[$nodeName]);
         $result = self::nodeForward($nodeName, "nodeHello", [], $node);
+        // Not held against the node as it is saved, which this didn't change.
+        unset(self::$nodeStatus[$nodeName]);
         if(!$result['success'] || !is_array($result['result'])){
             return $fail($result['error']);
         }
@@ -5184,8 +5050,9 @@ class mcservers{
 
     //Moving servers
     /*
-     * A stopped server can be moved to another PC (see Nodes). The main PC starts a background PHP-CLI process (moveWorker()) that copies the
-     * server's files in pieces of up to 1 MB through the communicators. Each piece is a short request, so every PC keeps answering while a server moves.
+     * A stopped server can be moved to another PC (see Nodes). The main PC starts a background PHP-CLI process (moveWorker()) that has the
+     * server's files sent by the PC it is on (mcservers.moveSend) to the one it moves to (mcservers.moveReceive) through communicator2, which
+     * keeps answering other calls while a server moves. The moving process passes them on, or reads or writes the main PC's side itself.
      * The PC the server is on won't start it while it moves (a lock file in its folder), and the main PC won't change it.
      * Once copied, the server is moved out of the way on its old PC and put in place on its new one, then deleted from its old PC. Its backups stay on its old PC.
      * Its automatic backup state (when it was last due, whether it was used since) goes with it, so it isn't due a backup straight away.
@@ -5194,11 +5061,6 @@ class mcservers{
     private const MOVE_LOCK_FILE = "mcservers-moving.json";
     private const UPDATE_TIMEOUT_SECONDS = 3600;
     private const PROXY_TYPES = ["velocity", "waterfall", "bungeecord"]; // Server types whose version isn't a Minecraft version
-    // Each request has a cost of its own (on Windows around 12 ms between two PCs), so pieces are 8 MB, which a request takes several of when
-    // they are small files. communicator before 1.10.1 copies what is left of a message for every 8 KB it sends, which gets slow for messages
-    // of several MB, and mcservers before 1.37.0 takes pieces of up to 1 MB, so with either on the other PC pieces are 1 MB.
-    private const MOVE_PIECE_BYTES = 8388608;
-    private const MOVE_SMALL_PIECE_BYTES = 1048576;
     private const MOVE_DONE_STATES = ["done", "failed"];
 
     /**
@@ -5240,19 +5102,11 @@ class mcservers{
         if(!is_array($pcs[$to] ?? null)){
             return $fail(ucfirst(self::pcLabel($to)) . " can't be reached");
         }
-        // Both PCs need to know how to move servers, and the one receiving it a communicator_server that doesn't keep every piece in memory.
-        $pieceBytes = self::MOVE_PIECE_BYTES;
+        // Both PCs need to know how to send and receive a server's files through communicator2.
         foreach([$from, $to] as $pc){
             $hello = $pc === "" ? self::nodeHello() : (self::nodeForward($pc, "nodeHello", [])['result'] ?? null);
-            if(!is_array($hello) || version_compare((string) ($hello['mcservers'] ?? "0"), "1.33.0", "<")){
-                return $fail(ucfirst(self::pcLabel($pc)) . " needs mcservers 1.33.0 or newer to move servers");
-            }
-            // The main PC's own side is read or written by the moving process itself, without its communicator.
-            if($pc !== "" && (version_compare((string) ($hello['mcservers'] ?? "0"), "1.37.0", "<") || version_compare((string) ($hello['communicator'] ?? "0"), "1.10.1", "<"))){
-                $pieceBytes = self::MOVE_SMALL_PIECE_BYTES;
-            }
-            if($pc === $to && version_compare((string) ($hello['communicatorServer'] ?? "0"), "1.19.2", "<")){
-                return $fail(ucfirst(self::pcLabel($pc)) . " needs communicator_server 1.19.2 or newer to receive a server, older versions keep every piece of it in memory until PHP-CLI is restarted");
+            if(!is_array($hello) || version_compare((string) ($hello['mcservers'] ?? "0"), "2.0.0", "<")){
+                return $fail(ucfirst(self::pcLabel($pc)) . " needs mcservers 2.0.0 or newer to move servers");
             }
         }
         $port = (int) $pcs[$from][$id]['port'];
@@ -5271,7 +5125,6 @@ class mcservers{
             'token' => $token, 'id' => $id, 'name' => (string) ($lock['name'] ?? $id), 'from' => $from, 'to' => $to,
             'state' => "starting", 'error' => "", 'warnings' => [],
             'files' => 0, 'totalBytes' => 0, 'doneBytes' => 0, 'backups' => (int) ($lock['backups'] ?? 0), 'backupBytes' => (int) ($lock['backupBytes'] ?? 0),
-            'pieceBytes' => $pieceBytes,
             'detached' => false, 'attached' => false, 'mainServer' => false,
             'startedAt' => time(), 'updatedAt' => time(), 'finishedAt' => null
         ];
@@ -5327,7 +5180,7 @@ class mcservers{
         return $pc === "" ? "the main PC" : $pc;
     }
 
-    // The moves, kept as files on the main PC so the moving process and the communicator can both read them.
+    // The moves, kept as files on the main PC so the moving process and the server manager can both read them.
     private static function moveFolder(string ...$parts):string|false{
         $serversDir = self::serverDir();
         if(!is_string($serversDir) || !self::ensureDir(self::joinPath($serversDir, "moving"))){
@@ -5395,21 +5248,15 @@ class mcservers{
         return in_array($action, ["serverInfo", "serverDir", "commonSettings", "backupOverview", "whatIsTheStartCommand", "parseServerPropertiesFile", "listContents"], true);
     }
     /**
-     * Runs a move step on a PC ("" is the main PC). The moving process reaches the main PC through its communicator like any other,
-     * so the steps always run in a communicator, where the server manager is.
+     * Runs a move step on a PC ("" is the main PC). The moving process reaches the main PC through its communicator2_server like any other,
+     * so the steps always run in a server manager.
      */
     private static function moveCall(string $pc, string $action, array $args):array{
-        // Reading and writing the files only needs the files and the lock file, so the moving process does the main PC's side itself,
-        // which saves a request through the communicator for every piece.
-        if($pc === "" && (!self::$isMoveWorker || in_array($action, ["moveRead", "moveWrite"], true))){
+        if($pc === "" && !self::$isMoveWorker){
             $result = self::nodeLocal($action, $args);
             return is_array($result) ? $result : ['success' => false, 'error' => $action . " failed"];
         }
-        $node = null;
-        if($pc === ""){
-            $settings = class_exists('communicator_server') ? communicator_server::getSettings() : ['ip' => "127.0.0.1", 'port' => 8080];
-            $node = ['address' => in_array($settings['ip'], ["0.0.0.0", ""], true) ? "127.0.0.1" : $settings['ip'], 'port' => $settings['port'], 'password' => communicator::getPasswordEncoded()];
-        }
+        $node = $pc === "" ? self::moveMainPc() : null;
         // A PC that didn't answer once is tried a few more times, as a move takes a while.
         for($try = 1; ; $try++){
             unset(self::$nodeStatus[$pc === "" ? "the main PC" : $pc]);
@@ -5423,6 +5270,22 @@ class mcservers{
             return ['success' => false, 'error' => $forwarded['error']];
         }
         return is_array($forwarded['result']) ? $forwarded['result'] : ['success' => false, 'error' => $action . " failed on " . self::pcLabel($pc)];
+    }
+    /**
+     * The main PC's own communicator2_server, as a node, for the moving process.
+     */
+    private static function moveMainPc():array{
+        return ['address' => "127.0.0.1", 'port' => class_exists('communicator2_server') ? communicator2_server::port() : 8090, 'key' => bin2hex(communicator2::key())];
+    }
+    /**
+     * Where a PC's calls go for the moving process: [address, port, key].
+     */
+    private static function moveTarget(string $pc):array{
+        $target = self::nodeTarget($pc === "" ? self::moveMainPc() : (self::nodes()[$pc] ?? []));
+        if(is_string($target)){
+            throw new RuntimeException(ucfirst(self::pcLabel($pc)) . ": " . $target);
+        }
+        return $target;
     }
     private static function moveStartWorker(string $token):bool{
         $null = self::nullDevice();
@@ -5585,60 +5448,51 @@ class mcservers{
             if(!$job['attached']){
                 $save(['state' => "listing"]);
                 $list = $step($from, "moveList", [$id, $token]);
-                $files = is_array($list['files'] ?? null) ? $list['files'] : [];
-                $total = array_sum(array_map(fn($file) => (int) $file[1], $files));
-                $save(['state' => "copying", 'files' => count($files), 'totalBytes' => $total, 'doneBytes' => 0]);
-                $step($to, "moveBegin", [$id, $token, $list['dirs'] ?? [], $total]);
+                $fileCount = (int) ($list['fileCount'] ?? 0);
+                $total = (int) ($list['totalBytes'] ?? 0);
+                $save(['state' => "copying", 'files' => $fileCount, 'totalBytes' => $total, 'doneBytes' => 0]);
+                $step($to, "moveBegin", [$id, $token, [], $total]);
 
-                // Pieces of files, together up to 8 MB a request (see MOVE_PIECE_BYTES), so small files go many at a time.
-                $pieceBytes = min(self::MOVE_PIECE_BYTES, max(65536, (int) ($job['pieceBytes'] ?? self::MOVE_SMALL_PIECE_BYTES)));
-                $done = 0;
+                // The PC it is on sends its files and the one it moves to writes them, checking each file as it arrives.
+                // The main PC's side is read or written here, which saves passing every piece through its server.
                 $lastSave = microtime(true);
-                $batch = [];
-                $batchBytes = 0;
-                $send = function() use (&$batch, &$batchBytes, &$done, &$lastSave, $step, $save, $from, $to, $id, $token):void{
-                    if($batch === []){
-                        return;
-                    }
-                    $read = $step($from, "moveRead", [$id, $token, array_map(fn($piece) => [$piece[0], $piece[1], $piece[2]], $batch)]);
-                    $items = [];
-                    foreach($batch as $i => $piece){
-                        $data = $read['pieces'][$i] ?? null;
-                        if(!is_array($data)){
-                            throw new RuntimeException("Part of " . $piece[0] . " wasn't read");
-                        }
-                        $items[] = [$piece[0], $piece[1], $data[0], $data[1], $piece[3], $piece[4]];
-                    }
-                    $step($to, "moveWrite", [$id, $token, $items]);
-                    $done += $batchBytes;
-                    $batch = [];
-                    $batchBytes = 0;
+                $progress = function(int $bytes) use (&$lastSave, $save):void{
                     if(microtime(true) - $lastSave >= 1){
                         $lastSave = microtime(true);
-                        $save(['doneBytes' => $done]);
+                        $save(['doneBytes' => $bytes]);
                     }
                 };
-                foreach($files as $file){
-                    [$path, $size, $mtime] = [(string) $file[0], (int) $file[1], (int) $file[2]];
-                    $offset = 0;
-                    do{
-                        $length = min($pieceBytes, $size - $offset);
-                        if($batch !== [] && ($batchBytes + $length > $pieceBytes || count($batch) >= 500)){
-                            $send();
-                        }
-                        $batch[] = [$path, $offset, $length, $size, $mtime];
-                        $batchBytes += $length;
-                        $offset += $length;
-                    } while($offset < $size);
+                $error = null;
+                if($from === ""){
+                    if(!self::moveLockMatches($id, $token)){
+                        throw new RuntimeException("Server " . $id . " isn't ready to move");
+                    }
+                    [$toIp, $toPort, $toKey] = self::moveTarget($to);
+                    $copied = communicator2::sendFiles("mcservers.moveReceive", [$id, $token], (string) self::serverDir($id), null, $toIp, $toPort, $toKey, $error, $progress, self::moveFilter());
                 }
-                $send();
+                elseif($to === ""){
+                    $in = self::moveFolder($token . "-in");
+                    if(!is_string($in) || !is_dir($in)){
+                        throw new RuntimeException("The move hasn't begun on " . self::thisPcName());
+                    }
+                    [$fromIp, $fromPort, $fromKey] = self::moveTarget($from);
+                    $copied = communicator2::receiveFiles("mcservers.moveSend", [$id, $token], $in, $fromIp, $fromPort, $fromKey, $error, $progress);
+                }
+                else{
+                    [$fromIp, $fromPort, $fromKey] = self::moveTarget($from);
+                    [$toIp, $toPort, $toKey] = self::moveTarget($to);
+                    $copied = communicator2::relay("mcservers.moveSend", [$id, $token], $fromIp, "mcservers.moveReceive", [$id, $token], $toIp, $fromPort, $fromKey, $toPort, $toKey, $error, $progress);
+                }
+                if(!is_array($copied)){
+                    throw new RuntimeException("Its files couldn't be copied: " . ($error ?? "unknown error"));
+                }
 
                 $save(['state' => "finishing", 'doneBytes' => $total]);
                 if(!$job['detached']){
                     $detached = $step($from, "moveDetach", [$id, $token]);
                     $save(['detached' => true, 'mainServer' => (bool) ($detached['mainServer'] ?? false)]);
                 }
-                $step($to, "moveAttach", [$id, $token, count($files), $total, $list['backupState'] ?? null, (bool) $job['mainServer']]);
+                $step($to, "moveAttach", [$id, $token, $fileCount, $total, $list['backupState'] ?? null, (bool) $job['mainServer']]);
                 $save(['attached' => true]);
             }
 
@@ -5739,7 +5593,7 @@ class mcservers{
         return ['success' => true, 'error' => ""];
     }
     /**
-     * The server's files and folders, its automatic backup state and whether it starts with PHP-CLI.
+     * How many files the server has and their size, its automatic backup state and whether it starts with PHP-CLI.
      * @internal
      */
     public static function moveList(string $id, string $token):array{
@@ -5747,23 +5601,17 @@ class mcservers{
             return ['success' => false, 'error' => "Server " . $id . " isn't ready to move"];
         }
         $dir = (string) self::serverDir($id);
-        $files = [];
-        $dirs = [];
+        $fileCount = 0;
+        $totalBytes = 0;
         try{
-            $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
-            foreach($items as $item){
-                if($item->isLink()){
-                    continue;
-                }
-                $path = str_replace("\\", "/", substr($item->getPathname(), strlen($dir) + 1));
-                if($path === self::MOVE_LOCK_FILE){
-                    continue;
-                }
-                if($item->isDir()){
-                    $dirs[] = $path;
-                }
-                elseif($item->isFile()){
-                    $files[] = [$path, (int) $item->getSize(), (int) $item->getMTime()];
+            $filter = self::moveFilter();
+            $walk = new RecursiveCallbackFilterIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS), function(SplFileInfo $item) use ($dir, $filter):bool{
+                return $filter(str_replace("\\", "/", substr($item->getPathname(), strlen($dir) + 1)), $item);
+            });
+            foreach(new RecursiveIteratorIterator($walk, RecursiveIteratorIterator::SELF_FIRST) as $item){
+                if($item->isFile()){
+                    $fileCount++;
+                    $totalBytes += (int) $item->getSize();
                 }
             }
         }
@@ -5772,10 +5620,38 @@ class mcservers{
         }
         $mainServers = settings::read('mainServers');
         return [
-            'success' => true, 'error' => "", 'files' => $files, 'dirs' => $dirs,
+            'success' => true, 'error' => "", 'fileCount' => $fileCount, 'totalBytes' => $totalBytes,
             'backupState' => self::loadBackupState($id, true) ?: null,
             'mainServer' => is_array($mainServers) && in_array($id, $mainServers)
         ];
+    }
+    /**
+     * What of a server's folder moves: not symbolic links (a linked mod or plugin is added again on its new PC) or the move's lock file.
+     */
+    private static function moveFilter():Closure{
+        return fn(string $path, SplFileInfo $item):bool => !$item->isLink() && $path !== self::MOVE_LOCK_FILE;
+    }
+    /**
+     * Sends a server's files to the PC it is moving to, as a stream (see moveWorker()).
+     * @internal Called by communicator2_server for mcservers.moveSend.
+     */
+    public static function moveSend(mixed $id, mixed $token):Generator{
+        if(!is_string($id) || !is_string($token) || !self::moveLockMatches($id, $token)){
+            throw new RuntimeException("Server " . (is_string($id) ? $id : "?") . " isn't ready to move from " . self::thisPcName());
+        }
+        return communicator2_files::read((string) self::serverDir($id), filter: self::moveFilter());
+    }
+    /**
+     * Receives a server's files into the folder moveBegin() made for them (see moveWorker()).
+     * @internal Called by communicator2_server for mcservers.moveReceive.
+     */
+    public static function moveReceive(mixed $id, mixed $token):communicator2_folder_writer{
+        $in = is_string($token) && self::validMoveToken($token) ? self::moveFolder($token . "-in") : false;
+        if(!is_string($id) || preg_match('/^\d{3}$/', $id) !== 1 || !is_string($in) || !is_dir($in)){
+            throw new RuntimeException("The move hasn't begun on " . self::thisPcName());
+        }
+        @touch($in); // Shows it is being written to, see moveTick()
+        return new communicator2_folder_writer($in);
     }
     /**
      * A file in a folder from a path sent with a move, or null if the path could reach outside it.
@@ -5791,44 +5667,6 @@ class mcservers{
             }
         }
         return self::joinPath($base, ...$parts);
-    }
-    /**
-     * Reads pieces of the server's files: items are [path, offset, length]. Returns 'pieces' => [[base64 data, md5]].
-     * @internal
-     */
-    public static function moveRead(string $id, string $token, array $items):array{
-        if(!self::moveLockMatches($id, $token)){
-            return ['success' => false, 'error' => "Server " . $id . " isn't ready to move"];
-        }
-        $dir = (string) self::serverDir($id);
-        $pieces = [];
-        foreach($items as $item){
-            [$path, $offset, $length] = is_array($item) ? array_pad(array_values($item), 3, null) : [null, null, null];
-            $file = self::movePath($dir, $path);
-            if($file === null || !is_int($offset) || !is_int($length) || $offset < 0 || $length < 0 || $length > self::MOVE_PIECE_BYTES){
-                return ['success' => false, 'error' => "A bad piece was asked for"];
-            }
-            $handle = @fopen($file, "rb");
-            if($handle === false){
-                return ['success' => false, 'error' => $path . " couldn't be read"];
-            }
-            $data = "";
-            if($length > 0 && fseek($handle, $offset) === 0){
-                while(strlen($data) < $length && !feof($handle)){
-                    $read = fread($handle, $length - strlen($data));
-                    if($read === false || $read === ""){
-                        break;
-                    }
-                    $data .= $read;
-                }
-            }
-            fclose($handle);
-            if(strlen($data) !== $length){
-                return ['success' => false, 'error' => $path . " changed while it was being copied"];
-            }
-            $pieces[] = [base64_encode($data), md5($data)];
-        }
-        return ['success' => true, 'error' => "", 'pieces' => $pieces];
     }
     /**
      * Moves the copied server's folder out of the way, so this PC no longer has it. Returns whether it started with PHP-CLI (it no longer does here).
@@ -5875,7 +5713,7 @@ class mcservers{
         return ['success' => true, 'error' => ""];
     }
     /**
-     * Deletes a moved server's old folder, a bit at a time so the communicator keeps answering. Call it until 'done' is true.
+     * Deletes a moved server's old folder, a bit at a time so communicator2_server keeps answering. Call it until 'done' is true.
      * Its backups are kept here, so there are always backups of it somewhere. Its new PC makes its new ones.
      * @internal
      */
@@ -5920,44 +5758,6 @@ class mcservers{
             $path = self::movePath($in, $dir);
             if($path === null || !self::ensureDir($path)){
                 return ['success' => false, 'error' => "The folder " . (is_string($dir) ? $dir : "?") . " couldn't be made on " . self::thisPcName()];
-            }
-        }
-        return ['success' => true, 'error' => ""];
-    }
-    /**
-     * Writes pieces of the server's files: items are [path, offset, base64 data, md5, the file's size, its modified time].
-     * @internal
-     */
-    public static function moveWrite(string $id, string $token, array $items):array{
-        $in = self::validMoveToken($token) ? self::moveFolder($token . "-in") : false;
-        if(!is_string($in) || !is_dir($in)){
-            return ['success' => false, 'error' => "The move hasn't begun on " . self::thisPcName()];
-        }
-        @touch($in); // Shows it is still being written to, see moveTick()
-        foreach($items as $item){
-            [$path, $offset, $encoded, $md5, $size, $mtime] = is_array($item) ? array_pad(array_values($item), 6, null) : array_fill(0, 6, null);
-            $file = self::movePath($in, $path);
-            $data = is_string($encoded) ? base64_decode($encoded, true) : false;
-            if($file === null || !is_int($offset) || $offset < 0 || !is_int($size) || $data === false){
-                return ['success' => false, 'error' => "A bad piece was sent"];
-            }
-            if(md5($data) !== $md5){
-                return ['success' => false, 'error' => "Part of " . $path . " was damaged on the way"];
-            }
-            if(!self::ensureDir(dirname($file))){
-                return ['success' => false, 'error' => "The folder for " . $path . " couldn't be made on " . self::thisPcName()];
-            }
-            $handle = @fopen($file, "c+b");
-            if($handle === false){
-                return ['success' => false, 'error' => $path . " couldn't be written on " . self::thisPcName() . (str_contains(PHP_OS_FAMILY, "Windows") ? ", Windows may not allow its name" : "")];
-            }
-            $ok = ($offset > 0 || ftruncate($handle, 0)) && fseek($handle, $offset) === 0 && fwrite($handle, $data) === strlen($data);
-            fclose($handle);
-            if(!$ok){
-                return ['success' => false, 'error' => $path . " couldn't be written on " . self::thisPcName() . ", is its disk full?"];
-            }
-            if($offset + strlen($data) >= $size && is_int($mtime)){
-                @touch($file, $mtime);
             }
         }
         return ['success' => true, 'error' => ""];
@@ -6046,7 +5846,7 @@ class mcservers{
         return file_exists($dir) ? null : true;
     }
     private static function thisPcName():string{
-        return class_exists('communicator') && is_string(communicator::getName()) ? communicator::getName() : "this PC";
+        return class_exists('communicator2') ? communicator2::getName() : "this PC";
     }
     private static function bytesText(int $bytes):string{
         return $bytes >= 1073741824 ? round($bytes / 1073741824, 1) . " GB" : round($bytes / 1048576) . " MB";
@@ -8064,7 +7864,7 @@ class mcservers{
     }
     private const BACKUPS_MARKER = "mcservers-backups.json";
     /**
-     * The marker in the backups folder: ['id' => the folder's random id, 'oneDriveBy' => the PC (communicator name) that does its OneDrive things, or null].
+     * The marker in the backups folder: ['id' => the folder's random id, 'oneDriveBy' => the PC (communicator2 name) that does its OneDrive things, or null].
      * PCs sharing a backups folder (a network share) see the same id. The main PC, with the OneDrive folder, puts its name in it, so the PCs
      * reaching it over the network leave OneDrive to it, see managedOneDriveFolder(). Made when it is missing.
      */
@@ -8981,7 +8781,7 @@ class mcservers{
     }
     /**
      * Installs an update, in a process of its own started by the server manager (see the queueUpdate action), so the manager and
-     * communicator carry on while an installer runs. What to install, and how it went, is in the server's file in the updating folder.
+     * communicator2_server carry on while an installer runs. What to install, and how it went, is in the server's file in the updating folder.
      * @internal
      */
     public static function updateWorker(string $id):void{
@@ -9843,7 +9643,8 @@ class mcservers{
      * @return array|false State information for every server on success or false on failure.
      */
     public static function getManagerServerStates(bool $checkSettings=false):array|false{
-        return communicator_client::customAction("mcservers", "getManagerStates", [$checkSettings]);
+        $states = communicator2::call("mcservers.getManagerStates", [$checkSettings]);
+        return is_array($states) ? $states : false;
     }
     /**
      * Lists all servers.
@@ -10657,10 +10458,8 @@ class mcservers{
      * A server's state, from this process's server manager when this is it, or by asking it.
      */
     private static function contentServerState(string $id):string{
-        foreach(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame){
-            if(($frame['class'] ?? null) === "communicator_server"){
-                return (string) (self::$serverStats[$id]['state'] ?? "stopped");
-            }
+        if(self::inManager()){
+            return (string) (self::$serverStats[$id]['state'] ?? "stopped");
         }
         return self::serverStatus($id);
     }

@@ -1,20 +1,16 @@
 {
     "id": "mcservers",
-    "version": "1.42.1",
+    "version": "2.0.0",
     "author": "tom",
     "name": "Minecraft Server Manager",
     "dependencies": [
         {
-            "id": "communicator",
-            "min": "1.10.2"
+            "id": "communicator2",
+            "min": "1.0.0"
         },
         {
-            "id": "communicator_client",
-            "min": "1.10.1"
-        },
-        {
-            "id": "communicator_server",
-            "min": "1.19.2"
+            "id": "communicator2_server",
+            "min": "1.0.0"
         },
         {
             "id": "e_7zip",
@@ -74,5 +70,5 @@
         "fedora"
     ],
     "architectures": [],
-    "description": "A backups folder that can't be reached for a moment (a network share) or a backupState.json OneDrive is holding is no longer taken as an empty backup state, which could skip a backup silently and then make the server look used so the next one wasn't skipped"
+    "description": "Talks through communicator2 instead of the old communicator packages: every call is now mcservers.<name> on communicator2_server (port 8090), the server manager runs inside communicator2_server, nodes are asked at the same time and the connections between PCs are encrypted, and servers move as streams of files checked as they arrive. Nodes saved before are carried over with their old password on port 8090. Every PC needs mcservers 2.0.0 and communicator2_server"
 }
